@@ -117,6 +117,7 @@
     c.saldo = Object.assign(p.saldo, c.saldo || {});
     c.meta = Object.assign(p.meta, c.meta || {});
     if (!c.conferidos) c.conferidos = {};
+    if (!Array.isArray(c.investimentos)) c.investimentos = [];
   }
 
   /* ---------- regras de cartão e projeção ---------- */
@@ -205,6 +206,12 @@
       }
     }
     for (const mv of S.movs.values()) futuro(mv.data, +mv.valor, mv.desc, mv.valor > 0 ? 'extra' : 'saida');
+    // investimentos: aportes/resgates registrados depois do saldo e aportes planejados
+    for (const iv of cfg.investimentos || []) {
+      for (const h of iv.hist || []) if (h.tipo === 'aporte' || h.tipo === 'resgate') futuro(h.data, h.tipo === 'aporte' ? -h.valor : +h.valor, (h.tipo === 'aporte' ? 'Aporte: ' : 'Resgate: ') + iv.nome, 'invest');
+      if (+iv.aporteMensal > 0 && !iv.encerrado)
+        for (let m = iv.aporteAte ? addM(iv.aporteAte, 1) : mes0; m <= mesFim; m = addM(m, 1)) futuro(dataNoMes(m, iv.diaAporte || 5), -iv.aporteMensal, 'Aporte planejado: ' + iv.nome, 'invest');
+    }
 
     ev.sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : b.valor - a.valor);
     const saldo0 = +cfg.saldo.valor || 0;
@@ -235,9 +242,10 @@
     // ajuste mensal fixo ao longo do período
     const sup = +cfg.meta.superavit || 0;
     const aZero = Math.max(0, -s / N);                       // terminar o período sem saldo negativo
-    const aSup = Math.max(0, (saldo0 + sup * N - s) / N);    // guardar "sup" por mês além do saldo de hoje
+    const aportesProj = -ev.filter(e => e.tipo === 'invest').reduce((a, e) => a + e.valor, 0); // aporte também é guardar
+    const aSup = Math.max(0, (saldo0 + sup * N - (s + aportesProj)) / N);    // guardar "sup" por mês além do saldo de hoje
     const resMedio = (s - saldo0) / N;                       // resultado médio por mês hoje
-    return { ini, mes0, mesFim, N, eventos: ev, meses, saldo0, saldoFinal: s, primNeg, minG, diaMinG, curto, primNegCurto, aZero, aSup, resMedio, sup, est, atrasados: ev.filter(e => e.atrasado) };
+    return { ini, mes0, mesFim, N, eventos: ev, meses, saldo0, saldoFinal: s, primNeg, minG, diaMinG, curto, primNegCurto, aZero, aSup, aportesProj, resMedio, sup, est, atrasados: ev.filter(e => e.atrasado) };
   }
 
   /* ---------- ícones ---------- */
@@ -247,9 +255,10 @@
     lancar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
     pessoas: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.5 3.4-5.5 6.5-5.5s5.7 2 6.5 5.5"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18.5 14.8c1.6.8 2.6 2.6 3 5.2"/></svg>',
     gastos: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 9 9h-9z"/><path d="M15 3.5A9 9 0 0 1 20.5 9H15z"/></svg>',
-    config: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>'
+    config: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>',
+    investir: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21v-8"/><path d="M12 13c0-4 3-6 7-6 0 4-3 6-7 6z"/><path d="M12 15c0-3-2.5-5-6-5 0 3 2.5 5 6 5z"/><path d="M7 21h10"/></svg>'
   };
-  const TABS = [['painel', 'Painel'], ['faturas', 'Faturas'], ['lancar', 'Lançar'], ['pessoas', 'Quem deve'], ['gastos', 'Gastos'], ['config', 'Ajustes']];
+  const TABS = [['painel', 'Painel'], ['faturas', 'Faturas'], ['lancar', 'Lançar'], ['pessoas', 'Quem deve'], ['gastos', 'Gastos'], ['investir', 'Investir'], ['config', 'Ajustes']];
 
   /* ---------- render principal ---------- */
   let C = null;
@@ -266,7 +275,7 @@
       '<nav class="tabs">' + TABS.map(([k, l]) => '<button data-tab="' + k + '" aria-current="' + (S.tab === k) + '"' + (k === 'lancar' ? ' class="lancar"' : '') + '><span class="ic">' + IC[k] + '</span><span class="lbl">' + l + '</span></button>').join('') + '</nav>' +
       '<main id="main"></main>';
     const main = document.getElementById('main');
-    ({ painel: vPainel, faturas: vFaturas, lancar: vLancar, pessoas: vPessoas, gastos: vGastos, config: vConfig }[S.tab] || vPainel)(main);
+    ({ painel: vPainel, faturas: vFaturas, lancar: vLancar, pessoas: vPessoas, gastos: vGastos, investir: vInvestir, config: vConfig }[S.tab] || vPainel)(main);
   }
 
   /* ---------- PAINEL ---------- */
@@ -639,6 +648,111 @@
     d.querySelector('[data-x]').onclick = () => d.close();
   }
 
+  /* ---------- INVESTIR ---------- */
+  const TIPOS_INV = ['Reserva de emergência', 'Poupança', 'CDB / LCI / LCA', 'Tesouro Direto', 'Fundos', 'Ações / FIIs', 'Previdência', 'Cripto', 'Outro'];
+  const invPor = id => S.config.investimentos.find(i => i.id === id);
+  function invResumo(iv) {
+    let atual = 0, aport = 0, ultSaldo = null;
+    const hs = (iv.hist || []).map((h, i) => Object.assign({ i }, h)).sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : a.i - b.i);
+    for (const h of hs) {
+      if (h.tipo === 'aporte') { atual += h.valor; aport += h.valor; }
+      else if (h.tipo === 'resgate') { atual -= h.valor; aport -= h.valor; }
+      else if (h.tipo === 'saldo') { if (atual === 0 && aport === 0) aport = h.valor; /* valor que já existia = aplicado */ atual = h.valor; ultSaldo = h.data; }
+    }
+    return { atual: r2(atual), aport: r2(aport), rend: r2(atual - aport), ultSaldo, hs };
+  }
+  function vInvestir(main) {
+    const cfg = S.config, L = cfg.investimentos;
+    const R = L.map(iv => Object.assign({ iv }, invResumo(iv)));
+    const tot = R.reduce((a, x) => a + x.atual, 0), aport = R.reduce((a, x) => a + x.aport, 0), rend = tot - aport;
+    const plan = L.filter(i => !i.encerrado).reduce((a, i) => a + (+i.aporteMensal || 0), 0);
+    const fixos = cfg.contas.filter(c => !c.ultima || c.ultima >= C.mesHoje).reduce((a, c) => a + (+c.valor || 0), 0);
+    const custoMes = fixos + (+cfg.meta.gastoMensal || 0);
+    const reserva = R.filter(x => x.iv.tipo === 'Reserva de emergência').reduce((a, x) => a + x.atual, 0);
+    let h = '<section class="card"><div class="card-head"><h2>Investimentos</h2><button class="btn sm pri" data-act="invnovo">+ Novo investimento</button></div>' +
+      '<div class="kpis">' + kpi('Total hoje', fmt(tot)) + kpi('Você aplicou', fmt(aport), 'aportes menos resgates') +
+      kpi('Rendimento', fmt(rend), aport > 0 ? (rend / aport * 100).toLocaleString('pt-BR', { maximumFractionDigits: 1 }) + '% sobre o aplicado' : '', rend < 0 ? 'neg' : 'pos') +
+      kpi('Aporte planejado', fmt0(plan) + '/mês', 'meta de superávit: ' + fmt0(cfg.meta.superavit) + '/mês', plan >= (+cfg.meta.superavit || 0) && plan > 0 ? 'pos' : '') + '</div>' +
+      '<div class="hint"><b>Reserva de emergência sugerida:</b> 6 meses do seu custo fixo (contas ' + fmt0(fixos) + ' + dia a dia ' + fmt0(cfg.meta.gastoMensal) + ' = ' + fmt0(custoMes) + '/mês) ≈ <b>' + fmt0(custoMes * 6) + '</b>. ' +
+      (reserva > 0 ? 'Você tem ' + fmt0(reserva) + ' (' + Math.round(reserva / (custoMes * 6) * 100) + '%).' : 'Comece por ela: liquidez diária, sem risco (CDB de liquidez diária, Tesouro Selic).') +
+      ' O aporte planejado entra na previsão do Painel como saída da conta no dia escolhido.</div></section>';
+    if (!L.length) {
+      h += '<section class="card"><p class="empty">Nenhum investimento ainda. Toque em <b>+ Novo investimento</b> para cadastrar a reserva de emergência ou o que já tiver aplicado.</p></section>';
+      main.innerHTML = h; return;
+    }
+    h += '<div class="grid2">';
+    for (const x of R) {
+      const iv = x.iv, meta = +iv.meta || 0;
+      const pct = meta > 0 ? Math.min(100, x.atual / meta * 100) : 0;
+      let ritmo = '';
+      if (meta > x.atual && +iv.aporteMensal > 0 && !iv.encerrado) { const n = Math.ceil((meta - x.atual) / iv.aporteMensal); ritmo = ' · no ritmo planejado chega em ' + mesNome(addM(C.mesHoje, n)) + ' (' + n + (n === 1 ? ' mês' : ' meses') + ')'; }
+      h += '<section class="card"><div class="card-head"><h3>' + esc(iv.nome) + '</h3><span class="pill ' + (iv.encerrado ? '' : 'acc') + '">' + esc(iv.encerrado ? 'encerrado' : iv.tipo || 'Outro') + '</span></div>' +
+        '<div class="small muted">' + esc([iv.instituicao, +iv.aporteMensal > 0 && !iv.encerrado ? 'aporta ' + fmt0(iv.aporteMensal) + ' todo dia ' + (iv.diaAporte || 5) : ''].filter(Boolean).join(' · ') || 'Sem aporte planejado') + '</div>' +
+        '<div class="num" style="font-size:24px;font-weight:700">' + fmt(x.atual) + '</div>' +
+        '<div class="small muted">aplicado ' + fmt(x.aport) + ' · rendimento <span class="' + (x.rend < 0 ? 'neg' : 'pos') + '">' + fmt(x.rend) + '</span>' + (x.ultSaldo ? ' · saldo conferido em ' + dBRano(x.ultSaldo) : '') + '</div>' +
+        (meta > 0 ? '<div class="bar"><i style="width:' + pct.toFixed(1) + '%"></i></div><div class="small muted">' + Math.round(pct) + '% da meta de ' + fmt0(meta) + (meta > x.atual ? ' · faltam ' + fmt0(meta - x.atual) : ' · meta atingida') + ritmo + '</div>' : '') +
+        '<div class="btns"><button class="btn sm pri" data-act="invmov" data-id="' + esc(iv.id) + '" data-t="aporte">Aporte</button><button class="btn sm" data-act="invmov" data-id="' + esc(iv.id) + '" data-t="resgate">Resgate</button>' +
+        '<button class="btn sm" data-act="invmov" data-id="' + esc(iv.id) + '" data-t="saldo">Atualizar saldo</button><button class="btn sm" data-act="invedit" data-id="' + esc(iv.id) + '">Editar</button></div>' +
+        (x.hs.length ? '<details><summary class="small">Histórico (' + x.hs.length + ')</summary><div class="list">' + x.hs.slice().reverse().map(e =>
+          '<div class="item" data-act="invh" data-id="' + esc(iv.id) + '" data-i="' + e.i + '"><div class="t">' + (e.tipo === 'aporte' ? 'Aporte' : e.tipo === 'resgate' ? 'Resgate' : 'Saldo conferido') + '</div><div class="m">' + dBRano(e.data) + (e.obs ? ' · ' + esc(e.obs) : '') + '</div><div class="v ' + (e.tipo === 'resgate' ? 'neg' : e.tipo === 'aporte' ? 'pos' : '') + '">' + (e.tipo === 'resgate' ? '-' : '') + fmt(e.valor) + '</div></div>').join('') + '</div></details>' : '') +
+        '</section>';
+    }
+    main.innerHTML = h + '</div>';
+  }
+  function dialogoInv(iv) {
+    const o = iv || { tipo: TIPOS_INV[0], diaAporte: 5 };
+    const d = dialogo('<div class="card-head"><h2>' + (iv ? 'Editar investimento' : 'Novo investimento') + '</h2><button class="btn sm" data-x>Fechar</button></div><form autocomplete="off"><div style="display:flex;flex-direction:column;gap:10px">' +
+      '<label class="f">Nome<input name="nome" required value="' + esc(o.nome || '') + '" placeholder="ex.: Reserva no Nubank"></label>' +
+      '<div class="row"><label class="f">Tipo<select name="tipo">' + TIPOS_INV.map(t => '<option' + (t === o.tipo ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>' +
+      '<label class="f">Onde está<input name="instituicao" value="' + esc(o.instituicao || '') + '" placeholder="ex.: Nubank, Inter, XP"></label></div>' +
+      '<div class="row"><label class="f">Meta (opcional)<input name="meta" inputmode="decimal" value="' + esc(o.meta ? String(o.meta).replace('.', ',') : '') + '" placeholder="ex.: 15.000"></label>' +
+      '<label class="f">Aporte por mês<input name="aporteMensal" inputmode="decimal" value="' + esc(o.aporteMensal ? String(o.aporteMensal).replace('.', ',') : '') + '" placeholder="0"></label>' +
+      '<label class="f">Dia do aporte<input name="diaAporte" type="number" min="1" max="31" value="' + esc(o.diaAporte || 5) + '"></label></div>' +
+      (iv ? '' : '<label class="f">Quanto já tem aplicado hoje (opcional)<input name="inicial" inputmode="decimal" placeholder="0,00"></label>') +
+      (iv ? '<label class="small" style="display:flex;gap:6px;align-items:center"><input type="checkbox" name="encerrado" style="width:auto"' + (o.encerrado ? ' checked' : '') + '> encerrado (some da previsão e do aporte planejado)</label>' : '') +
+      '<div class="btns"><button class="btn pri" type="submit" style="flex:1">Salvar</button>' + (iv ? '<button class="btn bad" type="button" data-del>Apagar</button>' : '') + '</div></div></form>');
+    d.querySelector('[data-x]').onclick = () => d.close();
+    d.querySelector('form').addEventListener('submit', async e => {
+      e.preventDefault(); const F = e.target.elements;
+      const novo = Object.assign(iv || { id: novoId('i'), hist: [] }, {
+        nome: F.nome.value.trim(), tipo: F.tipo.value, instituicao: F.instituicao.value.trim(),
+        meta: r2(parseValor(F.meta.value) || 0), aporteMensal: r2(parseValor(F.aporteMensal.value) || 0), diaAporte: Math.min(31, Math.max(1, +F.diaAporte.value || 5))
+      });
+      if (F.encerrado) novo.encerrado = F.encerrado.checked;
+      if (!iv) {
+        const ini = parseValor(F.inicial.value);
+        if (isFinite(ini) && ini > 0) novo.hist.push({ tipo: 'saldo', data: hojeISO(), valor: r2(ini), obs: 'saldo inicial' });
+        novo.aporteAte = C.mesHoje; // aporte planejado começa no mês que vem
+        S.config.investimentos.push(novo);
+      }
+      if (await guardar(salvarConfig, 'Investimento salvo')) d.close();
+    });
+    if (iv) botaoApagar(d.querySelector('[data-del]'), async () => {
+      S.config.investimentos = S.config.investimentos.filter(x => x.id !== iv.id);
+      if (await guardar(salvarConfig, 'Investimento apagado')) d.close();
+    });
+  }
+  function dialogoInvMov(iv, tipo, idx) {
+    const e = idx != null ? iv.hist[idx] : null; if (e) tipo = e.tipo;
+    const tit = { aporte: 'Aporte', resgate: 'Resgate', saldo: 'Atualizar saldo' }[tipo];
+    const dica = { aporte: 'Dinheiro que saiu da conta para o investimento.', resgate: 'Dinheiro que voltou do investimento para a conta.', saldo: 'O valor total que o app do banco mostra hoje (com rendimento). Serve para calcular quanto rendeu.' }[tipo];
+    const d = dialogo('<div class="card-head"><h2>' + tit + ' · ' + esc(iv.nome) + '</h2><button class="btn sm" data-x>Fechar</button></div><p class="small muted" style="margin:0">' + dica + '</p>' +
+      '<form autocomplete="off"><div style="display:flex;flex-direction:column;gap:10px"><label class="f">Valor<input name="valor" class="valor-in" inputmode="decimal" required value="' + esc(e ? String(e.valor).replace('.', ',') : '') + '" placeholder="0,00"></label>' +
+      '<div class="row"><label class="f">Data<input name="data" type="date" value="' + esc(e ? e.data : hojeISO()) + '"></label><label class="f">Observação<input name="obs" value="' + esc(e ? e.obs || '' : '') + '"></label></div>' +
+      '<div class="btns"><button class="btn pri" type="submit" style="flex:1">Salvar</button>' + (e ? '<button class="btn bad" type="button" data-del>Apagar</button>' : '') + '</div></div></form>');
+    d.querySelector('[data-x]').onclick = () => d.close();
+    d.querySelector('form').addEventListener('submit', async ev => {
+      ev.preventDefault(); const F = ev.target.elements; const v = parseValor(F.valor.value);
+      if (!isFinite(v) || v <= 0) { toast('Digite o valor.'); return; }
+      const reg = { tipo, data: F.data.value || hojeISO(), valor: r2(v), obs: F.obs.value.trim() };
+      iv.hist = iv.hist || [];
+      if (e) iv.hist[idx] = reg; else iv.hist.push(reg);
+      if (tipo === 'aporte' && reg.data.slice(0, 7) > (iv.aporteAte || '')) iv.aporteAte = reg.data.slice(0, 7); // aporte do mês feito
+      if (await guardar(salvarConfig, tit + ' registrado')) d.close();
+    });
+    if (e) botaoApagar(d.querySelector('[data-del]'), async () => { iv.hist.splice(idx, 1); if (await guardar(salvarConfig, 'Apagado')) d.close(); });
+  }
+
   /* ---------- AJUSTES ---------- */
   const LISTAS = {
     receitas: { t: 'Receitas mensais', d: 'Caem todo mês no mesmo dia.', campos: [['nome', 'Descrição', 'text'], ['dia', 'Dia', 'number'], ['valor', 'Valor', 'money']] },
@@ -756,6 +870,10 @@
       guardar(salvarConfig, 'Marcado');
     }
     else if (a === 'inclreemb') { S.ui.inclReemb = t.checked; render(); }
+    else if (a === 'invnovo') dialogoInv(null);
+    else if (a === 'invedit') dialogoInv(invPor(t.dataset.id));
+    else if (a === 'invmov') dialogoInvMov(invPor(t.dataset.id), t.dataset.t, null);
+    else if (a === 'invh') dialogoInvMov(invPor(t.dataset.id), null, +t.dataset.i);
     else if (a === 'addlinha') { const f = t.closest('form'); f.querySelector('tbody').appendChild(f.querySelector('template').content.cloneNode(true)); }
     else if (a === 'rmlinha') t.closest('tr').remove();
     else if (a === 'exportar') exportar();
