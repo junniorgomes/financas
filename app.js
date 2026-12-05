@@ -119,6 +119,7 @@
     if (!c.conferidos) c.conferidos = {};
     if (!Array.isArray(c.investimentos)) c.investimentos = [];
     if (!c.carteira) c.carteira = { valor: 0, data: '2000-01-01', em: '' }; // carteira começa vazia
+    if (!c.meses || typeof c.meses !== 'object') c.meses = {}; // fechamentos mensais
   }
 
   /* ---------- regras de cartão e projeção ---------- */
@@ -382,6 +383,9 @@
     const velho = (new Date(C.hoje) - new Date(cfg.saldo.data)) / 864e5;
     if (velho > 3) h += '<div class="verdict warn"><b>O banco foi conferido em ' + dBRano(cfg.saldo.data) + '.</b><span>A previsão parte dele. Abra o app do banco e toque em <b>Conferir banco</b>: na maioria das vezes é um toque só.</span></div>';
 
+    { const M = mesAnterior(), p0 = primeiroMesComDados();
+      if (p0 && p0 <= M && !cfg.meses[M]) { const r = resumoMes(M);
+        h += '<div class="verdict warn"><b>' + mesNome(M) + ' acabou.</b><span>Pelos seus lançamentos ' + (r.sobrou >= 0 ? 'sobrou <b class="num">' + fmt0(r.sobrou) + '</b>' : 'faltou <b class="num">' + fmt0(-r.sobrou) + '</b>') + '. Feche o mês para guardar no histórico.</span><div class="btns"><button class="btn sm pri" data-act="fechmes" data-m="' + M + '">Fechar ' + mesNome(M) + '</button></div></div>'; } }
     // resumo em frases simples
     const sup = +cfg.meta.superavit || 0, meta = +cfg.meta.gastoMensal || 0;
     const limite = Math.max(0, meta - P.aSup);
@@ -645,6 +649,88 @@
     });
   }
 
+  /* ---------- fechamento do mês ---------- */
+  function resumoMes(M) {
+    const cfg = S.config, n = diasNoMes(M);
+    const fixas = (cfg.receitas || []).reduce((a, r) => a + (+r.valor || 0), 0);
+    let semanais = 0;
+    for (let d = 1; d <= n; d++) { const wd = diaSem(M + '-' + pad(d)); for (const w of cfg.semanais || []) if (+w.diaSemana === wd) semanais += +w.valor || 0; }
+    let extras = 0, naoLanc = 0;
+    for (const m of S.movs.values()) {
+      if ((m.data || '').slice(0, 7) !== M) continue;
+      const k = kindDe(m);
+      if (k === 'comum' && m.valor > 0 && !reembolsavel(m.categoria) && !/reembolso/i.test(m.desc || '')) extras += +m.valor;
+      if (k === 'ajuste' && m.valor < 0) naoLanc -= m.valor;
+    }
+    const contasL = (cfg.contas || []).filter(c => !c.ultima || M <= c.ultima);
+    const contas = contasL.reduce((a, c) => a + (+c.valor || 0), 0);
+    const porCat = gastoPorCat(M); Object.keys(porCat).forEach(k => { porCat[k] = r2(porCat[k]); });
+    const gastos = Object.values(porCat).reduce((a, v) => a + v, 0);
+    let guardado = 0;
+    for (const iv of cfg.investimentos || []) for (const h of iv.hist || []) if ((h.data || '').slice(0, 7) === M) guardado += h.tipo === 'aporte' ? +h.valor : h.tipo === 'resgate' ? -h.valor : 0;
+    const limites = {}; cfg.categorias.forEach(c => { if (+c.limite > 0 && !c.reembolsavel) limites[c.nome] = +c.limite; });
+    const entrou = r2(fixas + semanais + extras), saiu = r2(contas + gastos + naoLanc);
+    return { mes: M, fixas: r2(fixas), semanais: r2(semanais), extras: r2(extras), entrou, contas: r2(contas), gastos: r2(gastos), naoLanc: r2(naoLanc), saiu, sobrou: r2(entrou - saiu), guardado: r2(guardado), porCat, limites };
+  }
+  // primeiro mês que dá para fechar: o dos dados mais antigos, mas no máximo 6 meses antes do último (meses antigos só têm parcelas velhas)
+  function primeiroMesComDados() {
+    let p = null;
+    for (const l of S.lancs.values()) if (l.data && (!p || l.data < p)) p = l.data;
+    for (const m of S.movs.values()) if (m.data && (!p || m.data < p)) p = m.data;
+    if (!p) return null;
+    const lim = addM(mesAnterior(), -6); return p.slice(0, 7) < lim ? lim : p.slice(0, 7);
+  }
+  const mesAnterior = () => addM(hojeISO().slice(0, 7), -1);
+  function mudouDesde(f) { const r = resumoMes(f.mes); return r2(r.sobrou - f.sobrou); }
+  function fecharMes(M, aoVivo) {
+    const r = resumoMes(M); r.em = agoraISO(); r.aprox = !aoVivo;
+    if (aoVivo && C && C.tot) r.tudo = C.tot.total;
+    else if (S.config.meses[M] && S.config.meses[M].tudo != null) r.tudo = S.config.meses[M].tudo; // refazer mantém o retrato do dia
+    S.config.meses[M] = r; return r;
+  }
+  function dialogoFechamento(M) {
+    const f = S.config.meses[M], r = resumoMes(M), aoVivo = M === mesAnterior();
+    const v = f || r, dif = f ? r2(r.sobrou - f.sobrou) : 0;
+    const linha = (t, val, cls, sub) => '<div class="item" style="cursor:default"><div class="t">' + t + '</div><div class="m">' + (sub || '') + '</div><div class="v ' + (cls || '') + '">' + fmt(val) + '</div></div>';
+    const cats = Object.entries(v.porCat || {}).sort((a, b) => b[1] - a[1]).slice(0, 6);
+    const d = dialogo('<div class="card-head"><h2>' + (f ? 'Mês fechado: ' : 'Fechar ') + mesNome(M) + '</h2><button class="btn sm" data-x>Fechar</button></div>' +
+      '<div class="verdict ' + (v.sobrou >= 0 ? 'good' : 'bad') + '"><div class="big">' + (v.sobrou >= 0 ? 'Sobrou ' + fmt(v.sobrou) : 'Faltou ' + fmt(-v.sobrou)) + '</div><span>Entrou ' + fmt0(v.entrou) + ', saiu ' + fmt0(v.saiu) + '.' + (v.guardado ? ' Guardou ' + fmt0(v.guardado) + ' em investimentos.' : '') + (v.tudo != null ? ' "Tudo que é meu" no fechamento: ' + fmt0(v.tudo) + '.' : '') + '</span></div>' +
+      (f && Math.abs(dif) >= 0.5 ? '<div class="verdict warn"><span>Mudou <b class="num">' + fmt(dif) + '</b> desde o fechamento (lançamentos alterados depois). Toque em <b>Refazer fechamento</b> para atualizar.</span></div>' : '') +
+      ((f ? f.aprox : !aoVivo) ? '<p class="small muted" style="margin:0">Mês fechado depois: usa o salário e as contas cadastrados hoje, então as entradas e as contas fixas são aproximadas.</p>' : '') +
+      '<div class="list">' + linha('Salário e receitas fixas', v.fixas, 'pos') + (v.semanais ? linha('Receitas semanais (média)', v.semanais, 'pos') : '') + (v.extras ? linha('Entradas extras lançadas', v.extras, 'pos') : '') +
+      linha('Contas fixas', -v.contas, 'neg') + linha('Gastos do dia a dia', -v.gastos, 'neg', 'cartão pelo total + Pix + dinheiro') + (v.naoLanc ? linha('Não lançado', -v.naoLanc, 'neg', 'visto nas conferências') : '') + '</div>' +
+      (cats.length ? '<details><summary class="small">Gasto por categoria</summary><div class="list">' + cats.map(([c, g]) => { const lim = (v.limites || {})[c]; return linha(esc(c), -g, lim && g > lim ? 'neg' : '', lim ? 'limite ' + fmt0(lim) + (g > lim ? ' · passou ' + fmt0(g - lim) : ' · dentro') : ''); }).join('') + '</div></details>' : '') +
+      '<div class="btns">' + (f ? '<button class="btn pri" data-refazer>Refazer fechamento</button><button class="btn bad" data-del>Apagar</button>' : '<button class="btn pri" data-ok style="flex:1">Fechar ' + mesNome(M) + '</button>') + '</div>');
+    d.querySelector('[data-x]').onclick = () => d.close();
+    const ok = d.querySelector('[data-ok]'), rf = d.querySelector('[data-refazer]'), del = d.querySelector('[data-del]');
+    if (ok) ok.onclick = async () => { fecharMes(M, aoVivo); if (await guardar(salvarConfig, mesNome(M) + ' fechado')) d.close(); };
+    if (rf) rf.onclick = async () => { fecharMes(M, false); S.config.meses[M].aprox = f.aprox; if (await guardar(salvarConfig, 'Fechamento refeito')) d.close(); };
+    if (del) botaoApagar(del, async () => { delete S.config.meses[M]; if (await guardar(salvarConfig, 'Fechamento apagado')) d.close(); });
+  }
+  async function fecharAnteriores() {
+    const p = primeiroMesComDados(), ult = mesAnterior(); if (!p) return;
+    let n = 0;
+    for (let M = p; M < ult; M = addM(M, 1)) if (!S.config.meses[M]) { fecharMes(M, false); n++; }
+    if (!n) { toast('Os meses anteriores já estão fechados.'); return; }
+    await guardar(salvarConfig, n + (n === 1 ? ' mês fechado' : ' meses fechados') + ' (aproximados)');
+  }
+  function cardHistorico() {
+    const ms = Object.values(S.config.meses).sort((a, b) => a.mes < b.mes ? 1 : -1);
+    const p = primeiroMesComDados(), ult = mesAnterior();
+    let faltam = 0; if (p) for (let M = p; M < ult; M = addM(M, 1)) if (!S.config.meses[M]) faltam++;
+    const pendUlt = p && p <= ult && !S.config.meses[ult];
+    let h = '<section class="card"><div class="card-head"><h2>Histórico mês a mês</h2>' + (faltam ? '<button class="btn sm" data-act="fechant">Fechar meses anteriores (' + faltam + ')</button>' : '') + '</div>';
+    if (pendUlt) h += '<div class="btns"><button class="btn sm pri" data-act="fechmes" data-m="' + ult + '">Fechar ' + mesNome(ult) + '</button></div>';
+    if (!ms.length) return h + '<p class="small muted" style="margin:0">Quando um mês acaba, feche-o para guardar quanto entrou, saiu e sobrou. Assim dá para ver se você está guardando mais com o tempo.</p></section>';
+    const med = k => { const a = ms.slice(0, k); return a.length ? a.reduce((x, f) => x + f.sobrou, 0) / a.length : 0; };
+    const mx = Math.max(1, ...ms.map(f => Math.abs(f.sobrou)));
+    h += '<div class="kpis">' + kpi('Média dos últimos 3', fmt0(med(3)) + '/mês', Math.min(3, ms.length) + ' mês(es) fechado(s)', med(3) < 0 ? 'neg' : 'pos') + (ms.length > 3 ? kpi('Média dos últimos 6', fmt0(med(6)) + '/mês', '', med(6) < 0 ? 'neg' : 'pos') : '') + '</div>';
+    h += '<div class="list">' + ms.map(f => { const dif = mudouDesde(f); return '<div class="item" data-act="fechmes" data-m="' + f.mes + '"><div class="t">' + mesNome(f.mes) + (f.aprox ? ' <span class="pill">aprox.</span>' : '') + (Math.abs(dif) >= 0.5 ? ' <span class="pill warn">mudou ' + fmt0(dif) + '</span>' : '') + '</div>' +
+      '<div class="m">entrou ' + fmt0(f.entrou) + ' · saiu ' + fmt0(f.saiu) + (f.guardado ? ' · guardou ' + fmt0(f.guardado) : '') + (f.tudo != null ? ' · tudo ' + fmt0(f.tudo) : '') + '<div class="bar ' + (f.sobrou < 0 ? 'over' : '') + '" style="margin-top:4px"><i style="width:' + (Math.abs(f.sobrou) / mx * 100).toFixed(1) + '%"></i></div></div>' +
+      '<div class="v ' + (f.sobrou < 0 ? 'neg' : 'pos') + '">' + fmt(f.sobrou) + '</div></div>'; }).join('') + '</div></section>';
+    return h;
+  }
+
   function vGastos(main) {
     const inclR = !!S.ui.inclReemb;
     const meses = []; for (let m = addM(C.mesHoje, -4); m <= C.mesHoje; m = addM(m, 1)) meses.push(m);
@@ -685,6 +771,7 @@
       });
     }
     h += '<tr class="tot"><td>Total</td>' + meses.map(m => '<td class="r num">' + fmt0(totMes(m)) + '</td>').join('') + '<td class="r num">' + fmt0(mediaTot) + '</td></tr></tbody></table></div></section>';
+    h += cardHistorico();
     main.innerHTML = h;
   }
 
@@ -1705,6 +1792,8 @@
     else if (a === 'cxgasto') { S.ui.modo = 'gastei'; S.ui.catCaixa = true; S.tab = 'lancar'; render(); window.scrollTo(0, 0); }
     else if (a === 'cxrepo') dialogoReposicao();
     else if (a === 'sugerirlim') dialogoLimites();
+    else if (a === 'fechmes') dialogoFechamento(t.dataset.m);
+    else if (a === 'fechant') fecharAnteriores();
     else if (a === 'cxfechar') dialogoFechar();
     else if (a === 'cxitem') dialogoCaixaItem(t.dataset.ref, t.dataset.id);
     else if (a === 'cxxlsx' || a === 'cxpdf') { const f = (cfg.caixa.fechamentos || []).find(x => x.id === t.dataset.f); if (f) (a === 'cxxlsx' ? gerarPlanilha(f) : gerarPDF(f)).catch(err => toast('Não gerou: ' + err.message, 6000)); }
@@ -1761,6 +1850,6 @@
     if (!window.supabase) { app.innerHTML = '<div class="center"><p>Sem internet para carregar o app. Tente de novo.</p></div>'; return; }
     sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
   }
-  window.__fin = { S, calc: () => calc(), faturaCalc, invResumo, carregarTaxas, gastoPorCat, limitesDoMes };
+  window.__fin = { S, calc: () => calc(), faturaCalc, invResumo, carregarTaxas, gastoPorCat, limitesDoMes, resumoMes };
   iniciar();
 })();
