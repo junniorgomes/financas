@@ -1016,15 +1016,66 @@
   /* ---------- INVESTIR ---------- */
   const TIPOS_INV = ['Reserva de emergência', 'Poupança', 'CDB / LCI / LCA', 'Tesouro Direto', 'Fundos', 'Ações / FIIs', 'Previdência', 'Cripto', 'Outro'];
   const invPor = id => S.config.investimentos.find(i => i.id === id);
+  /* ---------- taxas oficiais do Banco Central (CDI = série 12, Selic = série 11), % ao dia útil ---------- */
+  const SERIES = { CDI: 12, SELIC: 11 };
+  const TAXAS = {};
+  function lerTaxas(ix) {
+    if (!TAXAS[ix]) { try { TAXAS[ix] = JSON.parse(lerLS('fin-taxa-' + ix) || 'null'); } catch (e) { TAXAS[ix] = null; } }
+    return TAXAS[ix];
+  }
+  async function carregarTaxas() {
+    const usados = {};
+    for (const iv of (S.config && S.config.investimentos) || []) if (iv.indexador && SERIES[iv.indexador] && (iv.hist || []).length) {
+      const d0 = iv.hist.map(h => h.data).sort()[0]; if (!usados[iv.indexador] || d0 < usados[iv.indexador]) usados[iv.indexador] = d0;
+    }
+    const hoje = hojeISO(), br = iso => iso.slice(8, 10) + '/' + iso.slice(5, 7) + '/' + iso.slice(0, 4);
+    let mudou = false;
+    for (const [ix, d0] of Object.entries(usados)) {
+      const c = lerTaxas(ix);
+      if (c && c.de <= d0 && c.buscado === hoje) continue;
+      const de = c && c.de <= d0 ? c.ate : d0;
+      try {
+        const r = await fetch('https://api.bcb.gov.br/dados/serie/bcdata.sgs.' + SERIES[ix] + '/dados?formato=json&dataInicial=' + br(de) + '&dataFinal=' + br(hoje));
+        if (!r.ok) throw new Error('Banco Central respondeu ' + r.status);
+        const arr = await r.json(); const n = c && c.de <= d0 ? c : { de: d0, ate: d0, d: {} };
+        for (const x of arr) { const iso = x.data.slice(6, 10) + '-' + x.data.slice(3, 5) + '-' + x.data.slice(0, 2); n.d[iso] = +x.valor; if (iso > n.ate) n.ate = iso; }
+        n.buscado = hoje; TAXAS[ix] = n; gravLS('fin-taxa-' + ix, JSON.stringify(n)); mudou = true;
+      } catch (e) { console.warn('taxas ' + ix + ': ' + (e.message || e)); }
+    }
+    return mudou;
+  }
+  // fator de juros dos dias úteis em (de, ate]
+  function fatorJuros(ix, pct, de, ate) {
+    const t = lerTaxas(ix); if (!t || !(ate > de)) return 1;
+    let f = 1; for (const [d, v] of Object.entries(t.d)) if (d > de && d <= ate) f *= 1 + v / 100 * pct / 100;
+    return f;
+  }
+  // IR regressivo sobre o ganho de cada aplicação, pela idade dela
+  const aliquotaIR = dias => dias <= 180 ? 0.225 : dias <= 360 ? 0.2 : dias <= 720 ? 0.175 : 0.15;
+  const ehIsento = iv => !!iv.isento || iv.tipo === 'Poupança';
   function invResumo(iv) {
     let atual = 0, aport = 0, ultSaldo = null;
     const hs = (iv.hist || []).map((h, i) => Object.assign({ i }, h)).sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : a.i - b.i);
+    const ix = SERIES[iv.indexador] ? iv.indexador : null, pct = +iv.pct || 100, hoje = hojeISO();
+    let lotes = [], ultData = null, estimado = 0;
+    const crescer = ate => { if (!ix || !ultData || !(ate > ultData)) return; const f = fatorJuros(ix, pct, ultData, ate); if (f !== 1) { atual *= f; lotes.forEach(l => { l.valor *= f; }); } };
+    const escalar = novo => { const tot = lotes.reduce((a, l) => a + l.valor, 0); if (tot > 0) lotes.forEach(l => { l.valor *= novo / tot; }); };
     for (const h of hs) {
-      if (h.tipo === 'aporte') { atual += h.valor; aport += h.valor; }
-      else if (h.tipo === 'resgate') { atual -= h.valor; aport -= h.valor; }
-      else if (h.tipo === 'saldo') { if (atual === 0 && aport === 0) aport = h.valor; /* valor que já existia = aplicado */ atual = h.valor; ultSaldo = h.data; }
+      if (ix && h.data > hoje) break; // com rendimento calculado, só conta o que já aconteceu
+      crescer(h.data); ultData = h.data;
+      if (h.tipo === 'aporte') { atual += h.valor; aport += h.valor; lotes.push({ data: h.data, principal: h.valor, valor: h.valor }); }
+      else if (h.tipo === 'resgate') { const tot = lotes.reduce((a, l) => a + l.valor, 0); if (tot > 0) { const k = Math.max(0, 1 - h.valor / tot); lotes.forEach(l => { l.valor *= k; l.principal *= k; }); } atual -= h.valor; aport -= h.valor; }
+      else if (h.tipo === 'saldo') {
+        if (atual === 0 && aport === 0) aport = h.valor; /* valor que já existia = aplicado */
+        if (!lotes.length) lotes.push({ data: h.data, principal: h.valor, valor: h.valor }); else escalar(h.valor);
+        atual = h.valor; ultSaldo = h.data;
+      }
     }
-    return { atual: r2(atual), aport: r2(aport), rend: r2(atual - aport), ultSaldo, hs };
+    if (ix && ultData) { const a0 = atual; crescer(hoje); estimado = atual - a0; }
+    let ir = 0;
+    if (ix && !ehIsento(iv)) for (const l of lotes) { const g = l.valor - l.principal; if (g > 0) ir += g * aliquotaIR((new Date(hoje) - new Date(l.data)) / 864e5); }
+    const t = ix ? lerTaxas(ix) : null;
+    return { atual: r2(atual), aport: r2(aport), rend: r2(atual - aport), ultSaldo, hs, ix, pct, estimado: r2(estimado), desde: ultData, taxasAte: t ? t.ate : null, ir: r2(ir), liquido: r2(atual - ir) };
   }
   function vInvestir(main) {
     const cfg = S.config, L = cfg.investimentos;
@@ -1055,6 +1106,8 @@
         '<div class="small muted">' + esc([iv.instituicao, +iv.aporteMensal > 0 && !iv.encerrado ? 'aporta ' + fmt0(iv.aporteMensal) + ' todo dia ' + (iv.diaAporte || 5) : ''].filter(Boolean).join(' · ') || 'Sem aporte planejado') + '</div>' +
         '<div class="num" style="font-size:24px;font-weight:700">' + fmt(x.atual) + '</div>' +
         '<div class="small muted">aplicado ' + fmt(x.aport) + ' · rendimento <span class="' + (x.rend < 0 ? 'neg' : 'pos') + '">' + fmt(x.rend) + '</span>' + (x.ultSaldo ? ' · saldo conferido em ' + dBRano(x.ultSaldo) : '') + '</div>' +
+        (x.ix ? '<div class="hint" style="margin:0">' + (x.taxasAte ? 'Estimado com ' + String(x.pct).replace('.', ',') + '% ' + (x.ix === 'CDI' ? 'do CDI' : 'da Selic') + ' (taxas do Banco Central até ' + dBRano(x.taxasAte) + ')' + (x.estimado > 0.004 ? ': rendeu <b>' + fmt(x.estimado) + '</b> desde ' + dBRano(x.desde) : '') + '. ' +
+          (ehIsento(iv) ? 'Sem IR.' : 'Se resgatar hoje, depois do IR ≈ <b>' + fmt(x.liquido) + '</b> (IR ' + fmt(x.ir) + ').') + ' Confira com o banco de vez em quando em <b>Atualizar saldo</b>.' : 'Ainda sem as taxas do Banco Central (precisa de internet). Mostrando o último saldo.') + '</div>' : '') +
         (meta > 0 ? '<div class="bar"><i style="width:' + pct.toFixed(1) + '%"></i></div><div class="small muted">' + Math.round(pct) + '% da meta de ' + fmt0(meta) + (meta > x.atual ? ' · faltam ' + fmt0(meta - x.atual) : ' · meta atingida') + ritmo + '</div>' : '') +
         '<div class="btns"><button class="btn sm pri" data-act="invmov" data-id="' + esc(iv.id) + '" data-t="aporte">Aporte</button><button class="btn sm" data-act="invmov" data-id="' + esc(iv.id) + '" data-t="resgate">Resgate</button>' +
         '<button class="btn sm" data-act="invmov" data-id="' + esc(iv.id) + '" data-t="saldo">Atualizar saldo</button><button class="btn sm" data-act="invedit" data-id="' + esc(iv.id) + '">Editar</button></div>' +
@@ -1073,6 +1126,10 @@
       '<div class="row"><label class="f">Meta (opcional)<input name="meta" inputmode="decimal" value="' + esc(o.meta ? String(o.meta).replace('.', ',') : '') + '" placeholder="ex.: 15.000"></label>' +
       '<label class="f">Aporte por mês<input name="aporteMensal" inputmode="decimal" value="' + esc(o.aporteMensal ? String(o.aporteMensal).replace('.', ',') : '') + '" placeholder="0"></label>' +
       '<label class="f">Dia do aporte<input name="diaAporte" type="number" min="1" max="31" value="' + esc(o.diaAporte || 5) + '"></label></div>' +
+      '<div class="row"><label class="f">Rende<select name="indexador"><option value="">Não calcular</option><option value="CDI"' + (o.indexador === 'CDI' ? ' selected' : '') + '>% do CDI</option><option value="SELIC"' + (o.indexador === 'SELIC' ? ' selected' : '') + '>% da Selic</option></select></label>' +
+      '<label class="f">Percentual<input name="pct" inputmode="decimal" value="' + esc(String(o.pct || 100).replace('.', ',')) + '"></label></div>' +
+      '<label class="small" style="display:flex;gap:6px;align-items:center"><input type="checkbox" name="isento" style="width:auto"' + (o.isento ? ' checked' : '') + '> isento de IR (LCI, LCA; poupança já é isenta)</label>' +
+      '<p class="small muted" style="margin:0">Com "Rende" escolhido, o app usa as taxas oficiais do Banco Central para estimar o valor de hoje. Ex.: CDB de liquidez diária a 100% do CDI.</p>' +
       (iv ? '' : '<label class="f">Quanto já tem aplicado hoje (opcional)<input name="inicial" inputmode="decimal" placeholder="0,00"></label>') +
       (iv ? '<label class="small" style="display:flex;gap:6px;align-items:center"><input type="checkbox" name="encerrado" style="width:auto"' + (o.encerrado ? ' checked' : '') + '> encerrado (some da previsão e do aporte planejado)</label>' : '') +
       '<div class="btns"><button class="btn pri" type="submit" style="flex:1">Salvar</button>' + (iv ? '<button class="btn bad" type="button" data-del>Apagar</button>' : '') + '</div></div></form>');
@@ -1081,7 +1138,8 @@
       e.preventDefault(); const F = e.target.elements;
       const novo = Object.assign(iv || { id: novoId('i'), hist: [] }, {
         nome: F.nome.value.trim(), tipo: F.tipo.value, instituicao: F.instituicao.value.trim(),
-        meta: r2(parseValor(F.meta.value) || 0), aporteMensal: r2(parseValor(F.aporteMensal.value) || 0), diaAporte: Math.min(31, Math.max(1, +F.diaAporte.value || 5))
+        meta: r2(parseValor(F.meta.value) || 0), aporteMensal: r2(parseValor(F.aporteMensal.value) || 0), diaAporte: Math.min(31, Math.max(1, +F.diaAporte.value || 5)),
+        indexador: F.indexador.value, pct: r2(parseValor(F.pct.value) || 100), isento: F.isento.checked
       });
       if (F.encerrado) novo.encerrado = F.encerrado.checked;
       if (!iv) {
@@ -1090,7 +1148,7 @@
         novo.aporteAte = C.mesHoje; // aporte planejado começa no mês que vem
         S.config.investimentos.push(novo);
       }
-      if (await guardar(salvarConfig, 'Investimento salvo')) d.close();
+      if (await guardar(salvarConfig, 'Investimento salvo')) { d.close(); if (novo.indexador && await carregarTaxas()) render(); }
     });
     if (iv) botaoApagar(d.querySelector('[data-del]'), async () => {
       S.config.investimentos = S.config.investimentos.filter(x => x.id !== iv.id);
@@ -1101,11 +1159,14 @@
     const e = idx != null ? iv.hist[idx] : null; if (e) tipo = e.tipo;
     const tit = { aporte: 'Aporte', resgate: 'Resgate', saldo: 'Atualizar saldo' }[tipo];
     const dica = { aporte: 'Dinheiro que saiu da conta para o investimento.', resgate: 'Dinheiro que voltou do investimento para a conta.', saldo: 'O valor total que o app do banco mostra hoje (com rendimento). Serve para calcular quanto rendeu.' }[tipo];
+    const Rz = invResumo(iv), comEst = tipo === 'saldo' && !e && Rz.ix && Rz.taxasAte;
     const d = dialogo('<div class="card-head"><h2>' + tit + ' · ' + esc(iv.nome) + '</h2><button class="btn sm" data-x>Fechar</button></div><p class="small muted" style="margin:0">' + dica + '</p>' +
+      (comEst ? '<p class="small" style="margin:0">O app estima <b class="num">' + fmt(Rz.atual) + '</b> hoje. <span data-dif></span></p>' : '') +
       '<form autocomplete="off"><div style="display:flex;flex-direction:column;gap:10px"><label class="f">Valor<input name="valor" class="valor-in" inputmode="decimal" required value="' + esc(e ? String(e.valor).replace('.', ',') : '') + '" placeholder="0,00"></label>' +
       '<div class="row"><label class="f">Data<input name="data" type="date" value="' + esc(e ? e.data : hojeISO()) + '"></label><label class="f">Observação<input name="obs" value="' + esc(e ? e.obs || '' : '') + '"></label></div>' +
       '<div class="btns"><button class="btn pri" type="submit" style="flex:1">Salvar</button>' + (e ? '<button class="btn bad" type="button" data-del>Apagar</button>' : '') + '</div></div></form>');
     d.querySelector('[data-x]').onclick = () => d.close();
+    if (comEst) d.querySelector('form').elements.valor.addEventListener('input', ev => { const v = parseValor(ev.target.value), el = d.querySelector('[data-dif]'); el.textContent = isFinite(v) && v > 0 ? 'Diferença: ' + fmt(r2(v - Rz.atual)) + ' (' + ((v - Rz.atual) / Rz.atual * 100).toLocaleString('pt-BR', { maximumFractionDigits: 2 }) + '%). A conta recomeça deste valor.' : ''; });
     d.querySelector('form').addEventListener('submit', async ev => {
       ev.preventDefault(); const F = ev.target.elements; const v = parseValor(F.valor.value);
       if (!isFinite(v) || v <= 0) { toast('Digite o valor.'); return; }
@@ -1636,6 +1697,7 @@
       }
       aplicar(await DB.loadAll());
       render();
+      carregarTaxas().then(m => { if (m) render(); }).catch(() => {});
     } catch (e) {
       console.error(e);
       app.innerHTML = '<div class="center"><section class="card login"><h2>Não carregou</h2><p class="muted">' + esc(e.message || e) + '</p><button class="btn pri" onclick="location.reload()">Tentar de novo</button></section></div>';
@@ -1645,6 +1707,6 @@
     if (!window.supabase) { app.innerHTML = '<div class="center"><p>Sem internet para carregar o app. Tente de novo.</p></div>'; return; }
     sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
   }
-  window.__fin = { S, calc: () => calc(), faturaCalc };
+  window.__fin = { S, calc: () => calc(), faturaCalc, invResumo, carregarTaxas };
   iniciar();
 })();
