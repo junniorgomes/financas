@@ -390,6 +390,9 @@
     if (P.primNeg) frases.push('Atenção: em <b>' + dBRano(P.primNeg) + '</b> a conta fica no vermelho. O pior momento é <b class="num">' + fmt0(P.minG) + '</b> em ' + dBRano(P.diaMinG) + '. Precisa entrar dinheiro antes disso (13º, extras) ou cortar gastos.');
     frases.push('Até <b>' + mesNome(P.mesFim) + '</b> você fecha com <b class="num">' + fmt0(P.saldoFinal) + '</b> no banco' + (P.primNeg ? '' : ', sem ficar no vermelho') + '.');
     frases.push(sup > 0 ? 'Para guardar <b class="num">' + fmt0(sup) + '/mês</b>, gaste no máximo <b class="num">' + fmt0(limite) + '/mês</b> no dia a dia (cartão, Pix e dinheiro somados)' + (limite >= meta ? '. Sua meta atual de ' + fmt0(meta) + ' cabe.' : ', e não os ' + fmt0(meta) + ' de hoje.') : 'Você gasta em média ' + fmt0(meta) + '/mês no dia a dia (meta em Ajustes).');
+    limitesDoMes(C.mesHoje).filter(x => x.nivel).slice(0, 3).forEach(x => frases.push(x.nivel === 'over'
+      ? '<b>' + esc(x.nome) + '</b> passou do limite: <b class="num">' + fmt0(x.gasto) + '</b> de ' + fmt0(x.limite) + ' (' + Math.round(x.pct) + '%).'
+      : '<b>' + esc(x.nome) + '</b> já usou ' + Math.round(x.pct) + '% do limite (' + fmt0(x.gasto) + ' de ' + fmt0(x.limite) + ') e ' + (x.faltam === 1 ? 'falta 1 dia' : 'faltam ' + x.faltam + ' dias') + '. Sobram ' + fmt0(x.falta) + '.'));
     h += '<div class="verdict ' + (P.primNeg ? 'bad' : 'good') + '"><div class="big">' + (P.primNeg ? 'Vai faltar dinheiro' : 'O dinheiro dá') + '</div><ul>' + frases.map(f => '<li>' + f + '</li>').join('') + '</ul></div>';
 
     // detalhes técnicos (recolhidos)
@@ -593,6 +596,55 @@
   }
 
   /* ---------- GASTOS ---------- */
+  /* ---------- limites por categoria ---------- */
+  // gasto seu por categoria no mês (mesma regra da aba Gastos: cartão pelo total no mês da compra + Pix/dinheiro; sem terceiros nem reembolsáveis)
+  function gastoPorCat(mes) {
+    const o = {};
+    for (const l of S.lancs.values()) if ((l.pessoa || 'Eu') === 'Eu' && (l.data || '').slice(0, 7) === mes && !reembolsavel(l.categoria)) { const c = l.categoria || '(sem categoria)'; o[c] = (o[c] || 0) + (+l.valor || 0) * Math.max(1, +l.parcelas || 1); }
+    for (const m of S.movs.values()) if (kindDe(m) === 'comum' && m.valor < 0 && (m.data || '').slice(0, 7) === mes && !reembolsavel(m.categoria)) { const c = m.categoria || 'OUTROS'; o[c] = (o[c] || 0) - m.valor; }
+    return o;
+  }
+  function limitesDoMes(mes) {
+    const g = gastoPorCat(mes), hoje = hojeISO(), dm = diasNoMes(mes);
+    const faltam = mes === hoje.slice(0, 7) ? dm - +hoje.slice(8) : mes > hoje.slice(0, 7) ? dm : 0;
+    return S.config.categorias.filter(c => +c.limite > 0 && !c.reembolsavel).map(c => {
+      const gasto = r2(g[c.nome] || 0), pct = gasto / c.limite * 100;
+      return { nome: c.nome, limite: +c.limite, gasto, pct, falta: r2(c.limite - gasto), faltam, nivel: pct > 100 ? 'over' : pct >= 80 ? 'warn' : '' };
+    }).sort((a, b) => b.pct - a.pct);
+  }
+  function cardLimites() {
+    const L = limitesDoMes(C.mesHoje), meta = +S.config.meta.gastoMensal || 0;
+    if (!L.length) return '<section class="card"><div class="card-head"><h2>Limites por categoria</h2><button class="btn sm pri" data-act="sugerirlim">Sugerir limites</button></div><p class="small muted" style="margin:0">Dê um teto para cada categoria (ex.: Delivery R$ 200) e acompanhe aqui durante o mês. O app sugere pela sua média dos últimos 3 meses.</p></section>';
+    const soma = L.reduce((a, x) => a + x.limite, 0), gastoLim = L.reduce((a, x) => a + x.gasto, 0);
+    return '<section class="card"><div class="card-head"><h2>Limites de ' + mesNome(C.mesHoje) + '</h2><button class="btn sm" data-act="sugerirlim">Ajustar limites</button></div>' +
+      '<p class="small muted" style="margin:0">Faltam ' + L[0].faltam + ' dias no mês. Usado ' + fmt0(gastoLim) + ' de ' + fmt0(soma) + ' nas categorias com limite.' +
+      (meta ? ' Soma dos limites ' + fmt0(soma) + (soma > meta ? ' <b class="neg">passa</b>' : ' cabe na') + ' meta do dia a dia (' + fmt0(meta) + ').' : '') + '</p>' +
+      '<div style="display:flex;flex-direction:column;gap:10px">' + L.map(x => '<div style="display:flex;flex-direction:column;gap:4px"><div class="small" style="display:flex;justify-content:space-between;gap:8px"><b>' + esc(x.nome) + '</b><span class="num ' + (x.nivel === 'over' ? 'neg' : '') + '">' + Math.round(x.pct) + '%</span></div>' +
+        '<div class="bar ' + x.nivel + '"><i style="width:' + Math.min(100, x.pct).toFixed(1) + '%"></i></div>' +
+        '<div class="small muted num">' + fmt0(x.gasto) + ' de ' + fmt0(x.limite) + (x.falta >= 0 ? ' · sobra ' + fmt0(x.falta) : ' · <span class="neg">passou ' + fmt0(-x.falta) + '</span>') + '</div></div>').join('') + '</div></section>';
+  }
+  function dialogoLimites() {
+    const meses = [1, 2, 3].map(k => addM(C.mesHoje, -k)), G = meses.map(gastoPorCat);
+    const cats = S.config.categorias.filter(c => !c.reembolsavel).map(c => {
+      const media = G.reduce((a, g) => a + (g[c.nome] || 0), 0) / 3;
+      return { c, media, sug: media > 0 ? Math.ceil(media / 10) * 10 : 0 };
+    }).filter(x => x.media > 0 || +x.c.limite > 0).sort((a, b) => b.media - a.media);
+    const d = dialogo('<div class="card-head"><h2>Limites por categoria</h2><button class="btn sm" data-x>Fechar</button></div>' +
+      '<p class="small muted" style="margin:0">Sugestão = sua média de ' + mesNome(meses[2]) + ' a ' + mesNome(meses[0]) + '. Para guardar mais, baixe os limites das categorias que dá para cortar. Vazio ou 0 = sem limite.</p>' +
+      '<form autocomplete="off"><div class="tbl-wrap"><table><thead><tr><th>Categoria</th><th class="r">Média</th><th>Limite/mês</th></tr></thead><tbody>' +
+      cats.map(x => '<tr><td>' + esc(x.c.nome) + '</td><td class="r num muted">' + fmt0(x.media) + '</td><td><input data-cat="' + esc(x.c.nome) + '" inputmode="decimal" style="min-width:90px" value="' + esc(String(+x.c.limite > 0 ? x.c.limite : x.sug).replace('.', ',')) + '"></td></tr>').join('') +
+      '</tbody></table></div><p class="small" data-soma style="margin:8px 0"></p><div class="btns"><button class="btn pri" type="submit" style="flex:1">Salvar limites</button></div></form>');
+    d.querySelector('[data-x]').onclick = () => d.close();
+    const f = d.querySelector('form'), meta = +S.config.meta.gastoMensal || 0;
+    const soma = () => { const t = [...f.querySelectorAll('[data-cat]')].reduce((a, el) => a + (parseValor(el.value) || 0), 0); f.querySelector('[data-soma]').innerHTML = 'Soma dos limites: <b class="num">' + fmt0(t) + '</b>' + (meta ? (t > meta ? ' · <span class="neg">passa da meta do dia a dia (' + fmt0(meta) + ')</span>' : ' · cabe na meta do dia a dia (' + fmt0(meta) + ')') : ''); };
+    f.addEventListener('input', soma); soma();
+    f.addEventListener('submit', async e => {
+      e.preventDefault();
+      f.querySelectorAll('[data-cat]').forEach(el => { const c = S.config.categorias.find(x => x.nome === el.dataset.cat); if (c) c.limite = r2(Math.max(0, parseValor(el.value) || 0)); });
+      if (await guardar(salvarConfig, 'Limites salvos')) d.close();
+    });
+  }
+
   function vGastos(main) {
     const inclR = !!S.ui.inclReemb;
     const meses = []; for (let m = addM(C.mesHoje, -4); m <= C.mesHoje; m = addM(m, 1)) meses.push(m);
@@ -618,6 +670,7 @@
       '<div class="kpis">' + kpi('Média ' + mesNome(base[0]) + ' a ' + mesNome(base[2]), fmt0(mediaTot) + '/mês', meta ? 'meta do dia a dia: ' + fmt0(meta) : '', mediaTot > meta ? 'neg' : 'pos') +
       kpi(mesNome(C.mesHoje) + ' até agora', fmt0(totMes(C.mesHoje)), 'dia ' + (+C.hoje.slice(8)) + ' de ' + diasNoMes(C.mesHoje)) +
       (naoLanc > 0.5 ? kpi('Não lançado em ' + mesNome(C.mesHoje), fmt0(naoLanc), 'saiu sem lançar (visto nas conferências)', 'neg') : '') + '</div></section>';
+    h += cardLimites();
     // ideias de corte
     const cortaveis = grupos.filter(g => ['Comer fora', 'Lazer e assinaturas', 'Compras', 'Carro', 'Outros', 'Sem categoria'].includes(g.g) && g.media > 50);
     if (cortaveis.length) {
@@ -1529,7 +1582,7 @@
     contas: { t: 'Contas fixas (fora do cartão)', d: '“Paga até” = último mês pago. Última parcela vazia = sem fim.', campos: [['nome', 'Conta', 'text'], ['dia', 'Vence dia', 'number'], ['valor', 'Valor', 'money'], ['ultima', 'Última parcela', 'month'], ['pagaAte', 'Paga até', 'month']] },
     cartoes: { t: 'Cartões', d: 'Fechamento e vencimento conforme o app do banco.', campos: [['nome', 'Cartão', 'text'], ['fech', 'Fecha dia', 'number'], ['venc', 'Vence dia', 'number'], ['pagaAte', 'Fatura paga até', 'month']], renomeia: 'cartao' },
     pessoas: { t: 'Pessoas que usam seus cartões', d: 'Dia em que costumam devolver e até qual fatura já acertaram.', campos: [['nome', 'Pessoa', 'text'], ['dia', 'Devolve dia', 'number'], ['devolveuAte', 'Acertou até', 'month']], renomeia: 'pessoa' },
-    categorias: { t: 'Categorias', d: 'Grupo serve para o resumo de gastos. Reembolsável = não entra nos seus gastos (ex.: caixa de obra).', campos: [['nome', 'Categoria', 'text'], ['grupo', 'Grupo', 'text'], ['reembolsavel', 'Reembolsável', 'check']], renomeia: 'categoria' }
+    categorias: { t: 'Categorias', d: 'Grupo serve para o resumo de gastos. Reembolsável = não entra nos seus gastos (ex.: caixa de obra). Limite/mês = teto de gasto da categoria (vazio ou 0 = sem limite); acompanhe na aba Gastos.', campos: [['nome', 'Categoria', 'text'], ['grupo', 'Grupo', 'text'], ['reembolsavel', 'Reembolsável', 'check'], ['limite', 'Limite/mês', 'money']], renomeia: 'categoria' }
   };
   function vConfig(main) {
     const cfg = S.config, m = cfg.meta;
@@ -1651,6 +1704,7 @@
     else if (a === 'cxzero') { S.config.caixa = { nome: '', funcao: '', empreendimento: '', cidade: 'FORTALEZA', fundo: 800, saldoInicial: 0, depositoInicial: 0, obras: [], fechamentos: [] }; if (!cfg.categorias.some(c => c.nome === CAT_CAIXA)) cfg.categorias.push({ nome: CAT_CAIXA, grupo: 'Trabalho (reembolsa)', reembolsavel: true }); guardar(salvarConfig, 'Caixa criado. Preencha seus dados embaixo.'); }
     else if (a === 'cxgasto') { S.ui.modo = 'gastei'; S.ui.catCaixa = true; S.tab = 'lancar'; render(); window.scrollTo(0, 0); }
     else if (a === 'cxrepo') dialogoReposicao();
+    else if (a === 'sugerirlim') dialogoLimites();
     else if (a === 'cxfechar') dialogoFechar();
     else if (a === 'cxitem') dialogoCaixaItem(t.dataset.ref, t.dataset.id);
     else if (a === 'cxxlsx' || a === 'cxpdf') { const f = (cfg.caixa.fechamentos || []).find(x => x.id === t.dataset.f); if (f) (a === 'cxxlsx' ? gerarPlanilha(f) : gerarPDF(f)).catch(err => toast('Não gerou: ' + err.message, 6000)); }
@@ -1707,6 +1761,6 @@
     if (!window.supabase) { app.innerHTML = '<div class="center"><p>Sem internet para carregar o app. Tente de novo.</p></div>'; return; }
     sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
   }
-  window.__fin = { S, calc: () => calc(), faturaCalc, invResumo, carregarTaxas };
+  window.__fin = { S, calc: () => calc(), faturaCalc, invResumo, carregarTaxas, gastoPorCat, limitesDoMes };
   iniciar();
 })();
