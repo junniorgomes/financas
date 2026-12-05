@@ -62,8 +62,8 @@ h1,h2,h3{font-family:var(--f-display);margin:0;text-wrap:balance;letter-spacing:
 
 /* abas */
 nav.tabs{position:fixed;left:0;right:0;bottom:0;z-index:20;background:var(--surface);border-top:1px solid var(--line);
-  display:grid;grid-template-columns:repeat(7,1fr);padding:4px max(4px,env(safe-area-inset-right,0px)) calc(4px + env(safe-area-inset-bottom,0px)) max(4px,env(safe-area-inset-left,0px))}
-nav.tabs button{background:none;border:0;padding:6px 0;display:flex;flex-direction:column;align-items:center;gap:2px;font-size:10.5px;white-space:nowrap;font-weight:600;color:var(--ink-3);cursor:pointer;border-radius:10px}
+  display:grid;grid-template-columns:repeat(8,1fr);padding:4px max(4px,env(safe-area-inset-right,0px)) calc(4px + env(safe-area-inset-bottom,0px)) max(4px,env(safe-area-inset-left,0px))}
+nav.tabs button{background:none;border:0;padding:6px 0;display:flex;flex-direction:column;align-items:center;gap:2px;font-size:10px;min-width:0;white-space:nowrap;font-weight:600;color:var(--ink-3);cursor:pointer;border-radius:10px}
 nav.tabs button svg{width:22px;height:22px}
 nav.tabs button[aria-current="true"]{color:var(--accent)}
 nav.tabs button.lancar{color:var(--accent-ink)}
@@ -71,7 +71,7 @@ nav.tabs button.lancar span.ic{background:var(--accent);border-radius:12px;paddi
 nav.tabs button.lancar span.lbl{color:var(--accent)}
 main{max-width:980px;margin:0 auto;padding:16px max(16px,env(safe-area-inset-left,0px)) 110px max(16px,env(safe-area-inset-left,0px));display:flex;flex-direction:column;gap:14px}
 @media (min-width:860px){
-  nav.tabs{position:sticky;top:0;bottom:auto;max-width:980px;margin:0 auto;border:0;background:var(--bg);grid-template-columns:repeat(7,auto);justify-content:start;gap:4px;padding:10px 16px 0}
+  nav.tabs{position:sticky;top:0;bottom:auto;max-width:980px;margin:0 auto;border:0;background:var(--bg);grid-template-columns:repeat(8,auto);justify-content:start;gap:4px;padding:10px 16px 0}
   nav.tabs button{flex-direction:row;font-size:14px;padding:8px 14px;gap:8px}
   nav.tabs button[aria-current="true"]{background:var(--surface)}
   nav.tabs button svg{width:18px;height:18px}

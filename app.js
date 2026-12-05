@@ -147,7 +147,7 @@
   // quanto o movimento muda o bolso (ajuste nunca soma)
   function efeito(m, bolso) {
     const k = kindDe(m), v = +m.valor || 0;
-    if (k === 'ajuste') return 0;
+    if (k === 'ajuste' || k === 'caixaimport') return 0;
     if (k === 'transf') return (m.para === bolso ? v : 0) - (m.de === bolso ? v : 0);
     return bolsoDe(m) === bolso ? v : 0;
   }
@@ -159,6 +159,8 @@
     if (k === 'devolucao') return m.pessoa + ' devolveu empréstimo';
     if (k === 'repasse') return m.pessoa + ' pagou a parte do cartão (' + mesNome(m.mesCartao) + ')';
     if (k === 'ajuste') return 'Não lançado (' + (bolsoDe(m) === 'dinheiro' ? 'carteira' : 'banco') + ')';
+    if (k === 'reposicao') return 'Reposição do caixa de obra';
+    if (k === 'caixaimport') return (m.desc || 'Gasto do caixa') + ' (da planilha)';
     return m.desc || m.categoria || (m.valor > 0 ? 'Entrada' : 'Gasto');
   }
   // gasto do dia a dia fora do cartão (só lançamentos novos, com criadoEm: os antigos mantêm a regra antiga)
@@ -236,10 +238,13 @@
     for (const n of nomesPessoas()) { const v = emprestimoAberto(n); if (v > 0) { deveEmp += v; porPessoa[n] = (porPessoa[n] || 0) + v; } }
     const meDevem = r2(deveCartao + deveEmp);
     const investido = r2((cfg.investimentos || []).reduce((a, iv) => a + invResumo(iv).atual, 0));
+    const cxE = caixaEstado(); let caixa = cxE ? cxE.saldo : 0; // dinheiro da empresa que está com você (negativo = a empresa te deve)
+    if (cxE) for (const l of S.lancs.values()) if (l.caixa) { const c = cartaoPor(l.cartao), f0 = faturaDe(l); for (let i = 0; i < Math.max(1, +l.parcelas || 1); i++) if (!faturaSaiu(c, addM(f0, i))) caixa += +l.valor || 0; }
+    caixa = r2(caixa);
     // já comprometido: sua parte das faturas que ainda não saíram do banco
     let comprometido = 0;
     for (const c of cfg.cartoes) for (const [m, f] of Object.entries(C.fat[c.nome] || {})) if (!faturaSaiu(c, m)) comprometido += f.pessoas.Eu || 0;
-    return { banco, carteira, meDevem, deveCartao: r2(deveCartao), deveEmp: r2(deveEmp), porPessoa, investido, comprometido: r2(comprometido), total: r2(banco + carteira + meDevem + investido), atrFat, faturaSaiu };
+    return { banco, carteira, meDevem, deveCartao: r2(deveCartao), deveEmp: r2(deveEmp), porPessoa, investido, caixa, temCaixa: !!cxE, comprometido: r2(comprometido), total: r2(banco + carteira + meDevem + investido - caixa), atrFat, faturaSaiu };
   }
 
   function projetar(C) {
@@ -343,9 +348,10 @@
     pessoas: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.5 3.4-5.5 6.5-5.5s5.7 2 6.5 5.5"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18.5 14.8c1.6.8 2.6 2.6 3 5.2"/></svg>',
     gastos: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 9 9h-9z"/><path d="M15 3.5A9 9 0 0 1 20.5 9H15z"/></svg>',
     config: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>',
+    caixa: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6"/></svg>',
     investir: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21v-8"/><path d="M12 13c0-4 3-6 7-6 0 4-3 6-7 6z"/><path d="M12 15c0-3-2.5-5-6-5 0 3 2.5 5 6 5z"/><path d="M7 21h10"/></svg>'
   };
-  const TABS = [['painel', 'Painel'], ['faturas', 'Faturas'], ['lancar', 'Lançar'], ['pessoas', 'Quem deve'], ['gastos', 'Gastos'], ['investir', 'Investir'], ['config', 'Ajustes']];
+  const TABS = [['painel', 'Painel'], ['faturas', 'Faturas'], ['lancar', 'Lançar'], ['pessoas', 'Quem deve'], ['gastos', 'Gastos'], ['investir', 'Investir'], ['caixa', 'Caixa'], ['config', 'Ajustes']];
 
   /* ---------- render principal ---------- */
   let C = null;
@@ -359,13 +365,14 @@
       '<header class="top"><div class="wrap"><div class="tudo"><div class="brand">Minhas Finanças' + (LOCAL ? ' · modo local' : '') + '</div>' +
       '<div class="saldo-sub">Tudo que é meu</div>' +
       '<div class="saldo-top num">' + fmt(T.total) + '</div>' +
-      '<div class="partes">' + parte('Banco', T.banco, velho > 3 ? ' <span class="velho">conferido ' + dBR(atual.data) + '</span>' : '') + parte('Carteira', T.carteira) + parte('Me devem', T.meDevem) + parte('Investido', T.investido) + '</div>' +
+      '<div class="partes">' + parte('Banco', T.banco, velho > 3 ? ' <span class="velho">conferido ' + dBR(atual.data) + '</span>' : '') + parte('Carteira', T.carteira) + parte('Me devem', T.meDevem) + parte('Investido', T.investido) +
+      (T.temCaixa && Math.abs(T.caixa) >= 0.5 ? (T.caixa > 0 ? parte('Caixa da empresa', -T.caixa) : parte('Empresa me deve', -T.caixa)) : '') + '</div>' +
       (T.comprometido > 0.5 ? '<div class="saldo-sub">Já comprometido em faturas: <b class="num">' + fmt0(T.comprometido) + '</b></div>' : '') +
       '</div><div class="top-btns"><button class="ghost" data-act="saldo">Conferir banco</button><button class="ghost" data-act="carteira">Contar carteira</button></div></div></header>' +
       '<nav class="tabs">' + TABS.map(([k, l]) => '<button data-tab="' + k + '" aria-current="' + (S.tab === k) + '"' + (k === 'lancar' ? ' class="lancar"' : '') + '><span class="ic">' + IC[k] + '</span><span class="lbl">' + l + '</span></button>').join('') + '</nav>' +
       '<main id="main"></main>';
     const main = document.getElementById('main');
-    ({ painel: vPainel, faturas: vFaturas, lancar: vLancar, pessoas: vPessoas, gastos: vGastos, investir: vInvestir, config: vConfig }[S.tab] || vPainel)(main);
+    ({ painel: vPainel, faturas: vFaturas, lancar: vLancar, pessoas: vPessoas, gastos: vGastos, investir: vInvestir, caixa: vCaixa, config: vConfig }[S.tab] || vPainel)(main);
   }
 
   /* ---------- PAINEL ---------- */
@@ -697,7 +704,7 @@
       '<label class="f">Data<input name="data" type="date" value="' + esc(o && o.data || hoje) + '" required></label></div>' +
       '<label class="f" data-s="desc">Descrição (opcional)<input name="desc" list="dl-mov" value="' + esc(o && kindDe(o) === 'comum' ? o.desc || '' : '') + '" placeholder="ex.: Uber, conserto, mercado"></label>' +
       '<datalist id="dl-mov">' + descs.map(d => '<option value="' + esc(d) + '">').join('') + '</datalist>' +
-      '<label class="f" data-s="obs">Observação<input name="obs" value="' + esc(o && o.obs || '') + '"></label></div>';
+      '<label class="f" data-s="obs">Observação<input name="obs" value="' + esc(o && o.obs || '') + '"></label>' + camposCaixaHTML(o && o.caixa) + '</div>';
     return h;
   }
   function ligarNovo(form, orig, aoSalvar) {
@@ -710,7 +717,7 @@
       const ok = isCartao ? ['Eu'].concat(S.config.pessoas.map(p => p.nome)) : modo === 'gastei' ? ['Eu', 'Empréstimo'] : ['Eu'];
       if (!ok.includes(F.quem.value)) { F.quem.value = 'Eu'; press('quem', 'Eu'); }
       const quem = F.quem.value, emp = modo === 'gastei' && !isCartao && quem === 'Empréstimo';
-      const show = { mover: modo === 'mover', como: modo !== 'mover', 'quem-cartao': isCartao, 'quem-conta': modo === 'gastei' && !isCartao, 'quem-recebi': modo === 'recebi', emp, cartao: isCartao, cat: modo === 'gastei' && !emp, desc: modo !== 'mover' && !emp, obs: modo !== 'mover' && !isCartao };
+      const show = { mover: modo === 'mover', como: modo !== 'mover', 'quem-cartao': isCartao, 'quem-conta': modo === 'gastei' && !isCartao, 'quem-recebi': modo === 'recebi', emp, cartao: isCartao, cat: modo === 'gastei' && !emp, desc: modo !== 'mover' && !emp, obs: modo !== 'mover' && !isCartao && F.categoria.value !== CAT_CAIXA, caixa: modo === 'gastei' && !emp && F.categoria.value === CAT_CAIXA };
       form.querySelectorAll('[data-s]').forEach(el => { el.hidden = !show[el.dataset.s]; });
       form.querySelectorAll('.chip[data-g="como"][data-t="cartao"]').forEach(b => { b.hidden = modo !== 'gastei'; });
       F.data.previousSibling.textContent = modo === 'recebi' ? 'Data (futura = previsão)' : isCartao ? 'Data da compra' : 'Data';
@@ -732,13 +739,15 @@
       vis();
     });
     let catMexida = !!(orig && orig.categoria);
-    F.categoria.addEventListener('change', () => { catMexida = true; });
+    F.categoria.addEventListener('change', () => { catMexida = true; vis(); });
     F.loja.addEventListener('change', () => {
+      if (F.fornecedor && !F.fornecedor.value) F.fornecedor.value = F.loja.value.trim().toUpperCase();
       if (catMexida) return; const lj = F.loja.value.trim().toUpperCase();
       const ult = [...S.lancs.values()].filter(l => (l.loja || '').toUpperCase() === lj && l.categoria).sort((a, b) => (a.data < b.data ? 1 : -1))[0];
-      if (ult) F.categoria.value = ult.categoria;
+      if (ult) { F.categoria.value = ult.categoria; vis(); }
     });
     ['input', 'change'].forEach(ev => form.addEventListener(ev, info));
+    if (!orig && S.ui.catCaixa) { S.ui.catCaixa = false; if ([...F.categoria.options].some(op => op.value === CAT_CAIXA)) { F.categoria.value = CAT_CAIXA; catMexida = true; } }
     vis();
     if (!orig) setTimeout(() => { try { F.valor.focus({ preventScroll: true }); } catch (e) { /* sem foco */ } }, 50);
     form.addEventListener('submit', async e => {
@@ -750,6 +759,7 @@
       const botao = form.querySelector('button[type=submit]'); if (botao) botao.disabled = true;
       const fim = ok => { if (botao) botao.disabled = false; if (ok) { if (aoSalvar) aoSalvar(); } };
       const base = { id: (orig && orig.id) || novoId('m'), data };
+      const ehCaixa = !form.querySelector('[data-s="caixa"]').hidden && !!F.fornecedor;
       if (orig && orig.criadoEm) base.criadoEm = orig.criadoEm; else if (!orig) base.criadoEm = agoraISO();
       let m;
       if (modo === 'mover') {
@@ -759,6 +769,7 @@
         const n = Math.max(1, Math.round(+F.parcelas.value || 1));
         if (F.total.checked) v = r2(v / n);
         const l = { id: novoId('l'), data, cartao: como, pessoa: quem || 'Eu', categoria: F.categoria.value, loja: F.loja.value.trim().toUpperCase(), desc: F.desc.value.trim().toUpperCase(), valor: r2(v), parcelas: n, fatura1: F.fatura1.value || null };
+        if (ehCaixa) { if (!l.desc) l.desc = l.loja; l.caixa = await caixaDoForm(F, null, l.id); }
         gravLS('fin-ultcartao', como); gravLS('fin-ultcomo', como);
         return fim(await guardar(() => salvarLancs([l]), 'Lançado · fatura ' + mesNome(faturaDe(l)) + ' do ' + como));
       } else if (modo === 'gastei' && quem === 'Empréstimo') {
@@ -768,6 +779,8 @@
       } else {
         const cat = modo === 'gastei' ? F.categoria.value : '';
         m = Object.assign(base, { bolso: como, valor: r2(modo === 'gastei' ? -v : v), categoria: cat, desc: F.desc.value.trim() || (modo === 'gastei' ? (cat ? cat.charAt(0) + cat.slice(1).toLowerCase() : 'Gasto') : 'Entrada'), obs: F.obs.value.trim() });
+        if (ehCaixa) { m.desc = m.desc.toUpperCase(); m.caixa = await caixaDoForm(F, orig && orig.caixa, m.id); }
+        else if (orig && orig.caixa && orig.caixa.foto) FOTOS.del(orig.caixa.foto).catch(() => {});
       }
       if (modo !== 'mover') gravLS('fin-ultcomo', como);
       const msg = (orig ? 'Alterado' : 'Lançado') + (m.data > hojeISO() ? ' como previsão' : modo === 'mover' ? ' · ' + (m.de === 'conta' ? 'saque' : 'depósito') : ' · ' + (m.bolso === 'dinheiro' ? 'carteira' : 'conta'));
@@ -893,6 +906,17 @@
         '<p class="small" style="margin:0">Na conferência de ' + dBRano(m.data) + ' o ' + (bolsoDe(m) === 'dinheiro' ? 'dinheiro contado na carteira' : 'banco') + ' estava <b class="num">' + fmt(m.valor) + '</b> ' + (m.valor < 0 ? 'abaixo' : 'acima') + ' do que o app calculava. É dinheiro que ' + (m.valor < 0 ? 'saiu' : 'entrou') + ' sem ser lançado.</p>' +
         '<p class="small muted" style="margin:0">Este registro é só um lembrete: não muda nenhum saldo. Se você lançar o que faltava, pode apagá-lo.</p><div class="btns"><button class="btn bad" type="button" data-del>Apagar</button></div>');
       d.querySelector('[data-x]').onclick = () => d.close();
+      botaoApagar(d.querySelector('[data-del]'), apagar);
+      return;
+    }
+    if (k === 'caixaimport') return dialogoCaixaItem('m', m.id);
+    if (k === 'reposicao') {
+      d = dialogo('<div class="card-head"><h2>Reposição do caixa</h2><button class="btn sm" data-x>Fechar</button></div>' + (m.fech ? '<p class="small muted" style="margin:0">Já entrou num caixa fechado: não dá para mudar.</p>' :
+        '<form autocomplete="off"><div style="display:flex;flex-direction:column;gap:12px"><label class="f">Valor<input name="valor" class="valor-in" inputmode="decimal" value="' + esc(String(m.valor).replace('.', ',')) + '"></label><label class="f">Data<input name="data" type="date" value="' + esc(m.data) + '"></label>' +
+        '<div class="btns"><button class="btn pri" type="submit" style="flex:1">Salvar</button><button class="btn bad" type="button" data-del>Apagar</button></div></div></form>'));
+      d.querySelector('[data-x]').onclick = () => d.close();
+      if (m.fech) return;
+      d.querySelector('form').addEventListener('submit', async e => { e.preventDefault(); const v = parseValor(e.target.elements.valor.value); if (!isFinite(v) || v <= 0) { toast('Digite o valor.'); return; } if (await guardar(() => salvarMov(Object.assign({}, m, { valor: r2(v), data: e.target.elements.data.value || m.data })), 'Alterado')) d.close(); });
       botaoApagar(d.querySelector('[data-del]'), apagar);
       return;
     }
@@ -1094,6 +1118,349 @@
     if (e) botaoApagar(d.querySelector('[data-del]'), async () => { iv.hist.splice(idx, 1); if (await guardar(salvarConfig, 'Apagado')) d.close(); });
   }
 
+  /* ---------- CAIXA DE OBRA (fundo fixo da empresa) ---------- */
+  const CAT_CAIXA = 'CAIXA DE OBRA';
+  const DOCS = ['CUPOM', 'NOTA', 'RECIBO'];
+  const MESES_LONGO = ['JANEIRO', 'FEVEREIRO', 'MARÇO', 'ABRIL', 'MAIO', 'JUNHO', 'JULHO', 'AGOSTO', 'SETEMBRO', 'OUTUBRO', 'NOVEMBRO', 'DEZEMBRO'];
+  const LIB_XLSX = 'https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js';
+  const LIB_PDF = 'https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js';
+  function carregarScript(src) {
+    return new Promise((res, rej) => {
+      if (document.querySelector('script[src="' + src + '"]')) return res();
+      const s = document.createElement('script'); s.src = src; s.onload = () => res(); s.onerror = () => { s.remove(); rej(new Error('sem internet para carregar a ferramenta de arquivos')); };
+      document.head.appendChild(s);
+    });
+  }
+  function baixar(blob, nome) {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = nome;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+  }
+  // fotos das notas: Supabase Storage (pasta do próprio usuário) ou, no modo local, o navegador
+  const FOTOS = {
+    async put(path, blob) {
+      if (LOCAL) { gravLS('fin-foto:' + path, await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); })); return; }
+      const { error } = await sb.storage.from('notas').upload(path, blob, { contentType: 'image/jpeg', upsert: true });
+      if (error) throw error;
+    },
+    async url(path) {
+      if (LOCAL) return lerLS('fin-foto:' + path);
+      const { data, error } = await sb.storage.from('notas').createSignedUrl(path, 3600);
+      if (error) throw error; return data.signedUrl;
+    },
+    async del(path) {
+      if (LOCAL) { try { localStorage.removeItem('fin-foto:' + path); } catch (e) { /* nada */ } return; }
+      await sb.storage.from('notas').remove([path]);
+    }
+  };
+  async function comprimirFoto(file) {
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('não consegui abrir a foto')); i.src = URL.createObjectURL(file); });
+    const M = 1600, k = Math.min(1, M / Math.max(img.naturalWidth, img.naturalHeight));
+    const cv = document.createElement('canvas'); cv.width = Math.round(img.naturalWidth * k); cv.height = Math.round(img.naturalHeight * k);
+    cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height); URL.revokeObjectURL(img.src);
+    return new Promise(res => cv.toBlob(res, 'image/jpeg', 0.72));
+  }
+  async function enviarFoto(file, itemId) {
+    const blob = await comprimirFoto(file);
+    const path = (S.user ? S.user.id : 'local') + '/' + itemId + '-' + Date.now().toString(36) + '.jpg';
+    await FOTOS.put(path, blob); return path;
+  }
+  // todos os gastos do caixa (cartão ou fora dele) num formato só
+  function caixaItens() {
+    const out = [];
+    for (const l of S.lancs.values()) if (l.caixa) out.push({ ref: 'l', o: l, id: l.id, data: l.data, desc: l.desc || l.loja || '', valor: r2((+l.valor || 0) * Math.max(1, +l.parcelas || 1)), como: l.cartao });
+    for (const m of S.movs.values()) if (m.caixa) out.push({ ref: 'm', o: m, id: m.id, data: m.data, desc: m.desc || '', valor: r2(Math.abs(+m.valor || 0)), como: kindDe(m) === 'caixaimport' ? 'planilha' : BOLSO_NOME[bolsoDe(m)] });
+    out.forEach(i => { const c = i.o.caixa; i.fornecedor = c.fornecedor || ''; i.doc = c.doc || ''; i.obra = c.obra || ''; i.foto = c.foto || null; i.fech = c.fech || null; });
+    return out.sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : 0);
+  }
+  function caixaEstado() {
+    const cx = S.config && S.config.caixa; if (!cx) return null;
+    const fs = cx.fechamentos || [], ult = fs[fs.length - 1];
+    const saldoAnt = ult ? ult.saldoFinal : +cx.saldoInicial || 0;
+    const reps = [...S.movs.values()].filter(m => kindDe(m) === 'reposicao' && !m.fech).sort((a, b) => a.data < b.data ? -1 : 1);
+    const deposito = r2((ult ? 0 : +cx.depositoInicial || 0) + reps.reduce((a, m) => a + (+m.valor || 0), 0));
+    const abertos = caixaItens().filter(i => !i.fech);
+    const total = r2(abertos.reduce((a, i) => a + i.valor, 0));
+    return { cx, ult, saldoAnt, reps, deposito, abertos, total, saldo: r2(saldoAnt + deposito - total), semFoto: abertos.filter(i => !i.foto).length };
+  }
+  const codigoObra = nome => ((S.config.caixa.obras || []).find(o => semAcento(o.nome) === semAcento(nome)) || {}).codigo || '';
+  function porObra(itens) {
+    const m = {}; itens.forEach(i => { const k = i.obra || '(sem obra)'; m[k] = r2((m[k] || 0) + i.valor); });
+    return Object.entries(m).sort((a, b) => b[1] - a[1]);
+  }
+
+  function vCaixa(main) {
+    const E = caixaEstado();
+    if (!E) {
+      main.innerHTML = '<section class="card"><h2>Caixa de obra</h2><p class="small" style="margin:0">Aqui fica o fundo fixo da empresa: cada gasto com obra, fornecedor, tipo de documento e foto da nota. No fim, <b>Fechar caixa</b> gera a planilha no modelo da empresa e um PDF com as notas.</p>' +
+        '<p class="small muted" style="margin:0">Para começar, importe a sua planilha de caixa (.xlsx). O app pega seu nome, o fundo, o saldo anterior, o depósito, os gastos ainda não prestados e os códigos das obras.</p>' +
+        '<div class="btns"><label class="btn pri" style="cursor:pointer">Importar planilha do caixa…<input type="file" id="impcx" accept=".xlsx" hidden></label><button class="btn" data-act="cxzero">Começar sem planilha</button></div></section>';
+      document.getElementById('impcx').addEventListener('change', importarCaixa);
+      return;
+    }
+    const cx = E.cx, de = E.abertos[0] ? E.abertos[0].data : null;
+    let h = '<section class="card"><div class="card-head"><h2>Caixa de obra</h2><span class="small muted">fundo de ' + fmt0(cx.fundo) + '</span></div>' +
+      '<div class="kpis">' + kpi(E.saldo >= 0 ? 'Dinheiro da empresa com você' : 'A empresa te deve', fmt(Math.abs(E.saldo)), 'saldo anterior ' + fmt(E.saldoAnt) + ' + depósito ' + fmt(E.deposito), E.saldo < 0 ? 'neg' : '') +
+      kpi('Gasto neste caixa', fmt(E.total), E.abertos.length + ' gasto(s)' + (de ? ' desde ' + dBRano(de) : '')) +
+      kpi('Sem foto da nota', String(E.semFoto), E.semFoto ? 'tire a foto antes de fechar' : 'tudo com foto', E.semFoto ? 'neg' : 'pos') + '</div>' +
+      '<div class="btns"><button class="btn pri sm" data-act="cxgasto">+ Gasto do caixa</button><button class="btn sm" data-act="cxrepo">Registrar reposição</button><button class="btn sm" data-act="cxfechar">Fechar caixa</button></div></section>';
+    h += '<section class="card"><h2>Gastos deste caixa</h2>' + (E.abertos.length ? '<div class="list">' + E.abertos.map(itemCaixa).join('') + '</div>' : '<p class="empty">Nenhum gasto ainda. Lance com a categoria <b>CAIXA DE OBRA</b>.</p>') + '</section>';
+    if (E.abertos.length) h += '<section class="card"><h2>Por obra</h2><div class="list">' + porObra(E.abertos).map(([o, v]) => '<div class="item" style="cursor:default"><div class="t">' + esc(o) + '</div><div class="m">' + (codigoObra(o) ? 'código ' + esc(codigoObra(o)) : '<span class="pill warn">sem código</span>') + '</div><div class="v">' + fmt(v) + '</div></div>').join('') + '</div></section>';
+    if (E.reps.length) h += '<section class="card"><h2>Reposições recebidas</h2><div class="list">' + E.reps.map(itemMov).join('') + '</div></section>';
+    const fs = (cx.fechamentos || []).slice().reverse();
+    if (fs.length) h += '<section class="card"><h2>Caixas fechados</h2><div class="list">' + fs.map(f => '<div class="item" style="cursor:default"><div class="t">' + esc(nomeCaixa(f)) + '</div><div class="m">' + dBRano(f.de) + ' a ' + dBRano(f.ate) + ' · ' + f.itens.length + ' gastos · fechado ' + dBRano(f.data) + '</div><div class="v">' + fmt(f.total) + '</div>' +
+      '<div class="btns" style="grid-column:1/3"><button class="btn sm" data-act="cxxlsx" data-f="' + esc(f.id) + '">Planilha</button><button class="btn sm" data-act="cxpdf" data-f="' + esc(f.id) + '">PDF das notas</button></div></div>').join('') + '</div></section>';
+    h += '<section class="card"><details><summary>Dados do caixa e códigos das obras</summary><form id="fcx" style="display:flex;flex-direction:column;gap:10px;margin-top:10px">' +
+      '<label class="f">Nome<input name="nome" value="' + esc(cx.nome || '') + '"></label><div class="row"><label class="f">Função<input name="funcao" value="' + esc(cx.funcao || '') + '"></label><label class="f">Empreendimento<input name="empreendimento" value="' + esc(cx.empreendimento || '') + '"></label></div>' +
+      '<div class="row"><label class="f">Valor do fundo<input name="fundo" inputmode="decimal" value="' + esc(String(cx.fundo).replace('.', ',')) + '"></label><label class="f">Cidade (no rodapé)<input name="cidade" value="' + esc(cx.cidade || 'FORTALEZA') + '"></label></div>' +
+      '<div class="tbl-wrap"><table><thead><tr><th>Obra</th><th>Código</th><th></th></tr></thead><tbody>' + (cx.obras || []).map(o => linhaObra(o)).join('') + '</tbody></table></div><template>' + linhaObra({}) + '</template>' +
+      '<div class="btns"><button class="btn sm" type="button" data-act="cxaddobra">+ Obra</button><button class="btn sm pri" type="submit">Salvar</button></div></form></details></section>';
+    main.innerHTML = h;
+    const f = document.getElementById('fcx');
+    f.addEventListener('click', e => { const b = e.target.closest('[data-act]'); if (!b) return; e.stopPropagation(); if (b.dataset.act === 'cxaddobra') f.querySelector('tbody').appendChild(f.querySelector('template').content.cloneNode(true)); if (b.dataset.act === 'rmlinha') b.closest('tr').remove(); });
+    f.addEventListener('submit', e => {
+      e.preventDefault(); const F = f.elements;
+      Object.assign(cx, { nome: F.nome.value.trim().toUpperCase(), funcao: F.funcao.value.trim().toUpperCase(), empreendimento: F.empreendimento.value.trim().toUpperCase(), cidade: F.cidade.value.trim().toUpperCase() || 'FORTALEZA', fundo: r2(parseValor(F.fundo.value) || 0) });
+      cx.obras = [...f.querySelectorAll('tbody tr')].map(tr => ({ nome: tr.querySelector('[data-f=nome]').value.trim().toUpperCase(), codigo: tr.querySelector('[data-f=codigo]').value.trim() })).filter(o => o.nome);
+      guardar(salvarConfig, 'Caixa salvo');
+    });
+  }
+  const linhaObra = o => '<tr><td><input data-f="nome" value="' + esc(o.nome || '') + '"></td><td><input data-f="codigo" value="' + esc(o.codigo || '') + '" style="min-width:70px"></td><td><button class="btn sm" type="button" data-act="rmlinha" aria-label="Remover">×</button></td></tr>';
+  function itemCaixa(i) {
+    return '<div class="item" data-act="cxitem" data-ref="' + i.ref + '" data-id="' + esc(i.id) + '"><div class="t">' + esc(i.desc || 'Sem descrição') + '</div><div class="m">' + [dBRano(i.data), i.fornecedor, i.obra, i.doc, i.como].filter(Boolean).map(esc).join(' · ') +
+      (i.foto ? ' <span class="pill good">foto</span>' : ' <span class="pill warn">sem foto</span>') + '</div><div class="v">' + fmt(i.valor) + '</div></div>';
+  }
+  const nomeCaixa = f => 'Caixa de obra - ' + MES[+f.ate.slice(5, 7) - 1] + ' ' + f.ate.slice(0, 4);
+  const sugestoesCaixa = campo => [...new Set(caixaItens().map(i => i[campo]).filter(Boolean))].sort();
+
+  // campos do caixa dentro do formulário de lançar
+  function camposCaixaHTML(c) {
+    c = c || {}; const cx = S.config.caixa;
+    if (!cx) return '<div class="hint" data-s="caixa">Para guardar obra, fornecedor e foto, configure o caixa na aba <b>Caixa</b>.</div>';
+    const chip = (g, v, on) => '<button type="button" class="chip" data-g="' + g + '" data-v="' + esc(v) + '" aria-pressed="' + on + '">' + esc(v) + '</button>';
+    const obras = [...new Set((cx.obras || []).map(o => o.nome).concat(c.obra ? [c.obra] : []))];
+    return '<div data-s="caixa" style="display:flex;flex-direction:column;gap:12px;border-left:3px solid var(--accent);padding-left:10px">' +
+      '<input type="hidden" name="doc" value="' + esc(c.doc || 'CUPOM') + '"><input type="hidden" name="obra" value="' + esc(c.obra || (obras[0] || '')) + '">' +
+      '<label class="f">Fornecedor<input name="fornecedor" list="dl-forn" value="' + esc(c.fornecedor || '') + '" placeholder="ex.: SUPER AÇO"></label><datalist id="dl-forn">' + sugestoesCaixa('fornecedor').map(v => '<option value="' + esc(v) + '">').join('') + '</datalist>' +
+      '<div class="f"><span class="small" style="font-weight:600;color:var(--ink-2)">Documento</span><div class="chips">' + DOCS.map(d => chip('doc', d, d === (c.doc || 'CUPOM'))).join('') + '</div></div>' +
+      '<div class="f"><span class="small" style="font-weight:600;color:var(--ink-2)">Obra</span><div class="chips">' + obras.map(o => chip('obra', o, o === (c.obra || obras[0]))).join('') + '</div></div>' +
+      '<label class="f">Foto da nota' + (c.foto ? ' (já tem; escolha outra para trocar)' : '') + '<input name="foto" type="file" accept="image/*" capture="environment" style="font-size:14px"></label></div>';
+  }
+  async function caixaDoForm(F, orig, itemId) {
+    const c = Object.assign({}, orig || {}, { fornecedor: F.fornecedor.value.trim().toUpperCase(), doc: F.doc.value, obra: F.obra.value });
+    const file = F.foto.files && F.foto.files[0];
+    if (file) {
+      try { c.foto = await enviarFoto(file, itemId); if (orig && orig.foto) FOTOS.del(orig.foto).catch(() => {}); }
+      catch (e) { console.error(e); toast('A foto não subiu (' + (e.message || 'internet') + '). O gasto foi salvo; adicione a foto depois na aba Caixa.', 6000); }
+    }
+    if (!c.foto) c.foto = null;
+    return c;
+  }
+
+  // editar os dados de caixa de um gasto (descrição, fornecedor, documento, obra, foto)
+  async function dialogoCaixaItem(ref, id) {
+    const o = ref === 'l' ? S.lancs.get(id) : S.movs.get(id); if (!o || !o.caixa) return;
+    const fechado = !!o.caixa.fech;
+    const d = dialogo('<div class="card-head"><h2>Gasto do caixa</h2><button class="btn sm" data-x>Fechar</button></div>' +
+      '<p class="small muted" style="margin:0">' + dBRano(o.data) + ' · <b class="num">' + fmt(ref === 'l' ? (+o.valor || 0) * Math.max(1, +o.parcelas || 1) : Math.abs(o.valor)) + '</b>' + (fechado ? ' · já entregue num caixa fechado' : '') + '. Valor e data: edite em Lançar.</p>' +
+      '<div data-fotoprev class="small muted">' + (o.caixa.foto ? 'Carregando foto…' : 'Sem foto.') + '</div>' +
+      '<form autocomplete="off"><div style="display:flex;flex-direction:column;gap:12px"><label class="f">Descrição (como vai na planilha)<input name="desc" value="' + esc(o.desc || '') + '"></label>' + camposCaixaHTML(o.caixa) +
+      '<div class="btns"><button class="btn pri" type="submit" style="flex:1">Salvar</button>' + (kindDe(o) === 'caixaimport' && !fechado ? '<button class="btn bad" type="button" data-del>Apagar</button>' : '') + '</div></div></form>');
+    d.querySelector('[data-x]').onclick = () => d.close();
+    if (o.caixa.foto) FOTOS.url(o.caixa.foto).then(u => { const p = d.querySelector('[data-fotoprev]'); if (p && u) p.innerHTML = '<a href="' + esc(u) + '" target="_blank" rel="noopener"><img src="' + esc(u) + '" alt="Foto da nota" style="max-width:100%;max-height:260px;border-radius:10px;display:block"></a>'; }).catch(() => { const p = d.querySelector('[data-fotoprev]'); if (p) p.textContent = 'Não consegui abrir a foto agora.'; });
+    const form = d.querySelector('form');
+    form.addEventListener('click', e => { const b = e.target.closest('[data-g]'); if (!b) return; form.elements[b.dataset.g].value = b.dataset.v; form.querySelectorAll('[data-g="' + b.dataset.g + '"]').forEach(x => x.setAttribute('aria-pressed', String(x === b))); });
+    form.addEventListener('submit', async e => {
+      e.preventDefault(); const F = form.elements; const bt = form.querySelector('[type=submit]'); bt.disabled = true;
+      const n = Object.assign({}, o, { desc: F.desc.value.trim().toUpperCase(), caixa: await caixaDoForm(F, o.caixa, o.id) });
+      const ok = await guardar(() => ref === 'l' ? salvarLancs([n]) : salvarMov(n), 'Gasto do caixa salvo');
+      bt.disabled = false; if (ok) d.close();
+    });
+    const del = d.querySelector('[data-del]');
+    if (del) botaoApagar(del, async () => { if (await guardar(async () => { await DB.del([id]); S.movs.delete(id); if (o.caixa.foto) FOTOS.del(o.caixa.foto).catch(() => {}); }, 'Apagado')) d.close(); });
+  }
+
+  function dialogoReposicao() {
+    const E = caixaEstado(); const sug = E.ult && !E.reps.length ? E.ult.total : '';
+    const d = dialogo('<div class="card-head"><h2>Reposição do caixa</h2><button class="btn sm" data-x>Fechar</button></div>' +
+      '<p class="small muted" style="margin:0">O depósito que a empresa fez na sua conta para repor o fundo. Entra no banco, mas não conta como ganho: só devolve o caixa para ' + fmt0(E.cx.fundo) + '.</p>' +
+      '<form autocomplete="off"><div style="display:flex;flex-direction:column;gap:10px"><label class="f">Valor<input name="valor" class="valor-in" inputmode="decimal" value="' + esc(sug ? String(sug).replace('.', ',') : '') + '" placeholder="0,00"></label>' +
+      '<label class="f">Data em que caiu na conta<input name="data" type="date" value="' + hojeISO() + '"></label><button class="btn pri" type="submit">Registrar</button></div></form>');
+    d.querySelector('[data-x]').onclick = () => d.close();
+    d.querySelector('form').addEventListener('submit', async e => {
+      e.preventDefault(); const v = parseValor(e.target.elements.valor.value);
+      if (!isFinite(v) || v <= 0) { toast('Digite o valor.'); return; }
+      const m = { id: novoId('m'), kind: 'reposicao', bolso: 'conta', valor: r2(v), data: e.target.elements.data.value || hojeISO(), criadoEm: agoraISO() };
+      if (await guardar(() => salvarMov(m), 'Reposição registrada')) d.close();
+    });
+  }
+
+  function dialogoFechar() {
+    const E = caixaEstado();
+    if (!E.abertos.length) { toast('Não há gastos neste caixa.'); return; }
+    const de = E.abertos[0].data, ate = E.abertos[E.abertos.length - 1].data, fim = r2(E.saldoAnt + E.deposito - E.total);
+    const semObra = E.abertos.filter(i => !i.obra).length, semDesc = E.abertos.filter(i => !i.desc).length;
+    const d = dialogo('<div class="card-head"><h2>Fechar caixa</h2><button class="btn sm" data-x>Fechar</button></div>' +
+      '<div class="kpis">' + kpi('Período', dBRano(de) + ' a ' + dBRano(ate)) + kpi('Saldo anterior', fmt(E.saldoAnt)) + kpi('Depósito empresa', fmt(E.deposito)) + kpi('Total dos pagamentos', fmt(E.total), E.abertos.length + ' gastos') + kpi('Saldo final', fmt(fim), '', fim < 0 ? 'neg' : '') + '</div>' +
+      (E.semFoto || semObra || semDesc ? '<div class="verdict warn"><span>' + [E.semFoto ? E.semFoto + ' sem foto' : '', semObra ? semObra + ' sem obra' : '', semDesc ? semDesc + ' sem descrição' : ''].filter(Boolean).join(' · ') + '. Dá para fechar assim, mas confira antes.</span></div>' : '') +
+      '<form><div style="display:flex;flex-direction:column;gap:10px"><label class="f">Data do relatório<input name="data" type="date" value="' + hojeISO() + '"></label>' +
+      '<p class="small muted" style="margin:0">Fechar marca esses gastos como entregues e baixa a planilha no modelo da empresa e o PDF com as notas. Os próximos gastos começam um caixa novo.</p>' +
+      '<button class="btn pri" type="submit">Fechar e baixar os arquivos</button></div></form>');
+    d.querySelector('[data-x]').onclick = () => d.close();
+    d.querySelector('form').addEventListener('submit', async e => {
+      e.preventDefault(); const bt = e.target.querySelector('[type=submit]'); bt.disabled = true; bt.textContent = 'Fechando…';
+      const cx = E.cx, id = novoId('f');
+      const f = { id, data: e.target.elements.data.value || hojeISO(), de, ate, saldoAnterior: E.saldoAnt, deposito: E.deposito, depositoData: E.reps.length ? E.reps[E.reps.length - 1].data : null, total: E.total, saldoFinal: fim, fundo: cx.fundo,
+        itens: E.abertos.map(i => ({ ref: i.ref, id: i.id, data: i.data, desc: i.desc, fornecedor: i.fornecedor, doc: i.doc, obra: i.obra, valor: i.valor, foto: i.foto })) };
+      const lancs = [], movs = [];
+      E.abertos.forEach(i => { const n = Object.assign({}, i.o, { caixa: Object.assign({}, i.o.caixa, { fech: id }) }); (i.ref === 'l' ? lancs : movs).push(n); });
+      E.reps.forEach(m => movs.push(Object.assign({}, m, { fech: id })));
+      const depAntes = cx.depositoInicial; cx.fechamentos = (cx.fechamentos || []).concat([f]); cx.depositoInicial = 0;
+      const ok = await guardar(async () => {
+        await DB.put(movs.map(m => ({ id: m.id, tipo: 'mov', dados: semId(m) })));
+        if (lancs.length) await salvarLancs(lancs);
+        movs.forEach(m => S.movs.set(m.id, m));
+        await salvarConfig();
+      }, 'Caixa fechado. Baixando os arquivos…');
+      if (!ok) { cx.fechamentos.pop(); cx.depositoInicial = depAntes; bt.disabled = false; bt.textContent = 'Fechar e baixar os arquivos'; return; }
+      d.close();
+      try { await gerarPlanilha(f); await gerarPDF(f); } catch (err) { console.error(err); toast('Caixa fechado, mas os arquivos não saíram: ' + err.message + '. Baixe de novo em "Caixas fechados".', 7000); }
+    });
+  }
+
+  // planilha no mesmo modelo da empresa (Relatório de pequenas despesas)
+  async function gerarPlanilha(f) {
+    await carregarScript(LIB_XLSX);
+    const cx = S.config.caixa, wb = new window.ExcelJS.Workbook();
+    const mes = MESES_LONGO[+f.ate.slice(5, 7) - 1];
+    const ws = wb.addWorksheet(mes, { views: [{ showGridLines: false }], pageSetup: { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0, margins: { left: 0.25, right: 0.25, top: 0.75, bottom: 0.75, header: 0.3, footer: 0.3 } } });
+    [21.14, 101.57, 52.29, 26.14, 39.14, 29, 26.14, 10.29].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
+    const fonte = b => ({ name: 'Arial', size: 16, bold: !!b });
+    const borda = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
+    const MOEDA = '_-"R$"\\ * #,##0.00_-;\\-"R$"\\ * #,##0.00_-;_-"R$"\\ * "-"??_-;_-@_-';
+    const COR = { azul: 'FFD9E1F2', verde: 'FFE2EFDA', laranja: 'FFFCE4D6', amarelo: 'FFFFF2CC' };
+    const cel = (ref, v, o) => {
+      o = o || {}; const c = ws.getCell(ref); if (v !== undefined && v !== null) c.value = v;
+      c.font = fonte(o.b); c.alignment = { vertical: 'middle', horizontal: o.h, wrapText: !!o.w };
+      if (o.borda !== false) c.border = borda; if (o.fmt) c.numFmt = o.fmt; if (o.cor) c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COR[o.cor] } };
+      return c;
+    };
+    const dataXL = iso => iso ? new Date(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10))) : null;
+    ws.mergeCells('A1:G1'); cel('A1', 'RELATÓRIO DE PEQUENAS DESPESAS ', { b: 1, h: 'center' });
+    ws.mergeCells('A2:C2'); cel('A2', 'DADOS PESSOAIS', { b: 1, h: 'left' });
+    ws.mergeCells('D2:E5'); cel('D2', '');
+    ws.mergeCells('F2:G3'); cel('F2', 'PERÍODO:', { b: 1, h: 'center', w: 1 });
+    ws.mergeCells('A3:B3'); cel('A3', 'NOME: ' + (cx.nome || '')); cel('C3', '');
+    ws.mergeCells('A4:B4'); cel('A4', 'FUNÇÃO: ' + (cx.funcao || '')); cel('C4', '');
+    ws.mergeCells('A5:B5'); cel('A5', 'EMPREENDIMENTO: ' + (cx.empreendimento || '')); cel('C5', '');
+    cel('F4', 'De:'); cel('G4', dataXL(f.de), { h: 'center', fmt: 'dd/mm/yy' });
+    cel('F5', 'À:'); cel('G5', dataXL(f.ate), { h: 'center', fmt: 'dd/mm/yy' });
+    ['DATA', 'DESCRIÇÃO', 'FORNECEDOR', 'TIPO DOC.', 'OBRA', 'ENTRADA/SAÍDA', 'ACUMULADO'].forEach((t, i) => cel(String.fromCharCode(65 + i) + '7', t, { b: 1, h: 'center' }));
+    ws.mergeCells('A8:E8'); cel('A8', '', { cor: 'azul' }); cel('F8', 'SALDO ANTERIOR', { b: 1, h: 'center', cor: 'azul' }); cel('G8', f.saldoAnterior, { b: 1, fmt: MOEDA, cor: 'azul' });
+    cel('A9', dataXL(f.depositoData), { b: 1, h: 'center', fmt: 'dd/mm/yy', cor: 'verde' }); ws.mergeCells('B9:E9'); cel('B9', 'DEPOSITO EMPRESA', { b: 1, h: 'center', cor: 'verde' });
+    cel('F9', f.deposito, { b: 1, fmt: MOEDA, cor: 'verde' }); cel('G9', { formula: 'SUM(F9+G8)' }, { b: 1, fmt: MOEDA, cor: 'verde' });
+    const n = Math.max(21, f.itens.length), r0 = 10, rN = r0 + n - 1;
+    for (let k = 0; k < n; k++) {
+      const r = r0 + k, it = f.itens[k];
+      cel('A' + r, it ? dataXL(it.data) : null, { h: 'center', w: 1, fmt: 'dd/mm/yy' });
+      cel('B' + r, it ? (it.desc || '').toUpperCase() : null, { w: 1 }); cel('C' + r, it ? it.fornecedor : null, { w: 1 });
+      cel('D' + r, it ? it.doc : null, { h: 'center', w: 1 }); cel('E' + r, it ? it.obra : null, { h: 'left', w: 1 });
+      cel('F' + r, it ? it.valor : null, { b: 1, w: 1, fmt: MOEDA }); cel('G' + r, { formula: 'G' + (r - 1) + '-F' + r }, { b: 1, w: 1, fmt: MOEDA });
+      if (it && ((it.desc || '').length > 55 || (it.fornecedor || '').length > 28)) ws.getRow(r).height = 40.9;
+    }
+    const rT = rN + 1;
+    ws.mergeCells('A' + rT + ':E' + rT); cel('A' + rT, 'TOTAL DOS PAGAMENTOS ', { b: 1, h: 'center', cor: 'laranja' });
+    cel('F' + rT, { formula: 'SUM(F' + r0 + ':F' + rN + ')' }, { b: 1, fmt: MOEDA, cor: 'laranja' }); cel('G' + rT, { formula: 'G' + rN }, { b: 1, fmt: MOEDA });
+    const rI = rT + 2, rG = rI + 1, rS = rI + 2;
+    ws.mergeCells('D' + rI + ':E' + rI); cel('D' + rI, 'VALOR CAIXA INICIAL'); cel('F' + rI, f.fundo, { fmt: MOEDA, cor: 'amarelo' });
+    const dr = f.data; cel('B' + rG, (cx.cidade || 'FORTALEZA') + ', ' + dr.slice(8, 10) + ' DE ' + MESES_LONGO[+dr.slice(5, 7) - 1] + ' ' + dr.slice(0, 4), { b: 1, h: 'center', borda: false });
+    ws.mergeCells('D' + rG + ':E' + rG); cel('D' + rG, 'VALOR GASTO TOTAL'); cel('F' + rG, { formula: 'SUM(F' + r0 + ':F' + rN + ')' }, { fmt: MOEDA, cor: 'amarelo' });
+    ws.mergeCells('D' + rS + ':E' + rS); cel('D' + rS, 'SALDO'); cel('F' + rS, { formula: 'F' + rI + '-F' + rG }, { fmt: MOEDA, cor: 'verde' });
+    porObra(f.itens).forEach(([obra], k) => {
+      const r = rS + k, cod = codigoObra(obra);
+      const A = ws.getCell('A' + r); A.value = cod && !isNaN(+cod) ? +cod : (cod || null); A.font = fonte(); A.border = { left: { style: 'thin' } };
+      const B = ws.getCell('B' + r); B.value = obra; B.font = fonte();
+      const Cc = ws.getCell('C' + r); Cc.value = { formula: 'SUMIF(E' + r0 + ':E' + rN + ',"' + obra.replace(/"/g, '""') + '",F' + r0 + ':F' + rN + ')' }; Cc.font = fonte(); Cc.numFmt = MOEDA;
+    });
+    ws.pageSetup.printArea = 'A1:G' + Math.max(rS + porObra(f.itens).length, rS + 1);
+    baixar(new Blob([await wb.xlsx.writeBuffer()], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), nomeCaixa(f) + '.xlsx');
+  }
+
+  // PDF com a lista e a foto de cada nota, na ordem da planilha
+  async function gerarPDF(f) {
+    await carregarScript(LIB_PDF);
+    const { jsPDF } = window.jspdf; const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+    const W = 210, H = 297, M = 12;
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(14); doc.text(nomeCaixa(f) + ' — notas', M, 18);
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(10);
+    doc.text('Período ' + dBRano(f.de) + ' a ' + dBRano(f.ate) + ' · total ' + fmt(f.total) + ' · ' + f.itens.length + ' gastos', M, 25);
+    let y = 34;
+    f.itens.forEach((it, k) => {
+      if (y > H - 15) { doc.addPage(); y = 18; }
+      const linha = (k + 1) + '. ' + dBRano(it.data) + ' · ' + (it.desc || '').toUpperCase() + ' · ' + (it.fornecedor || '') + ' · ' + (it.obra || '') + ' · ' + fmt(it.valor) + (it.foto ? '' : '  (SEM FOTO)');
+      const ls = doc.splitTextToSize(linha, W - 2 * M); doc.text(ls, M, y); y += ls.length * 5 + 1;
+    });
+    for (let k = 0; k < f.itens.length; k++) {
+      const it = f.itens[k]; if (!it.foto) continue;
+      let src; try { src = await FOTOS.url(it.foto); } catch (e) { continue; }
+      const img = await new Promise(res => { const i = new Image(); i.crossOrigin = 'anonymous'; i.onload = () => res(i); i.onerror = () => res(null); i.src = src; });
+      if (!img) continue;
+      doc.addPage(); doc.setFont('helvetica', 'bold'); doc.setFontSize(11);
+      doc.text(doc.splitTextToSize((k + 1) + '. ' + dBRano(it.data) + ' · ' + (it.desc || '').toUpperCase() + ' · ' + fmt(it.valor), W - 2 * M), M, 14);
+      doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.text((it.fornecedor || '') + ' · ' + (it.doc || '') + ' · ' + (it.obra || ''), M, 24);
+      const cv = document.createElement('canvas'); cv.width = img.naturalWidth; cv.height = img.naturalHeight; cv.getContext('2d').drawImage(img, 0, 0);
+      const maxW = W - 2 * M, maxH = H - 30 - M, k2 = Math.min(maxW / img.naturalWidth, maxH / img.naturalHeight);
+      doc.addImage(cv.toDataURL('image/jpeg', 0.8), 'JPEG', M, 30, img.naturalWidth * k2, img.naturalHeight * k2);
+    }
+    baixar(doc.output('blob'), nomeCaixa(f) + ' - notas.pdf');
+  }
+
+  // primeiro uso: lê a planilha de caixa (.xlsx) e traz dados, saldo, depósito, gastos em aberto e códigos das obras
+  async function importarCaixa(e) {
+    const file = e.target.files[0]; if (!file) return;
+    try {
+      toast('Lendo a planilha…'); await carregarScript(LIB_XLSX);
+      const wb = new window.ExcelJS.Workbook(); await wb.xlsx.load(await file.arrayBuffer());
+      const val = c => { let v = c.value; if (v && typeof v === 'object') { if (v.richText) v = v.richText.map(t => t.text).join(''); else if ('result' in v) v = v.result; else if (v.text) v = v.text; } return v; };
+      const txt = c => { const v = val(c); return v == null ? '' : (v instanceof Date ? '' : String(v)).trim(); };
+      const iso = v => v instanceof Date ? v.getUTCFullYear() + '-' + pad(v.getUTCMonth() + 1) + '-' + pad(v.getUTCDate()) : null;
+      const ws = wb.worksheets[0];
+      const tira = (s, p) => s.replace(new RegExp('^' + p + ':?\\s*', 'i'), '').trim();
+      const info = { nome: tira(txt(ws.getCell('A3')), 'NOME'), funcao: tira(txt(ws.getCell('A4')), 'FUNÇÃO'), empreendimento: tira(txt(ws.getCell('A5')), 'EMPREENDIMENTO'), saldoInicial: r2(+val(ws.getCell('G8')) || 0), depositoInicial: r2(+val(ws.getCell('F9')) || 0), fundo: 0, cidade: 'FORTALEZA' };
+      const gastos = [];
+      for (let r = 10; r < 200; r++) {
+        if (/TOTAL DOS PAGAMENTOS/i.test(txt(ws.getCell('A' + r)))) break;
+        const d = iso(val(ws.getCell('A' + r))), v = +val(ws.getCell('F' + r));
+        if (d && v > 0) gastos.push({ data: d, desc: txt(ws.getCell('B' + r)).toUpperCase(), fornecedor: txt(ws.getCell('C' + r)).toUpperCase(), doc: txt(ws.getCell('D' + r)).toUpperCase(), obra: txt(ws.getCell('E' + r)).toUpperCase(), valor: r2(v) });
+      }
+      const obras = {};
+      wb.worksheets.forEach(w => {
+        let rodape = false;
+        w.eachRow((row, r) => {
+          const a = val(row.getCell(1)), b = txt(row.getCell(2)), d = txt(row.getCell(4)), e5 = txt(row.getCell(5));
+          if (/VALOR CAIXA INICIAL/i.test(d)) { rodape = true; if (!info.fundo) info.fundo = r2(+val(row.getCell(6)) || 0); }
+          if (!rodape && r >= 10 && e5 && iso(val(row.getCell(1)))) { const k = e5.toUpperCase(); if (!(k in obras)) obras[k] = ''; }
+          if (rodape && b && (typeof a === 'number' || /^\d+$/.test(String(a || '')))) { const k = b.toUpperCase(); if (!obras[k]) obras[k] = String(a); }
+          const m = /^([A-ZÀ-Ú ]+),\s*\d/i.exec(b); if (m && rodape) info.cidade = m[1].trim().toUpperCase();
+        });
+      });
+      if (!info.fundo) info.fundo = 800;
+      const lista = Object.entries(obras).map(([nome, codigo]) => ({ nome, codigo })).sort((a, b) => (b.codigo ? 1 : 0) - (a.codigo ? 1 : 0) || a.nome.localeCompare(b.nome));
+      const tot = r2(gastos.reduce((a, g) => a + g.valor, 0));
+      const d = dialogo('<div class="card-head"><h2>Conferir a importação</h2><button class="btn sm" data-x>Fechar</button></div>' +
+        '<div class="kpis">' + kpi('Fundo', fmt(info.fundo)) + kpi('Saldo anterior', fmt(info.saldoInicial)) + kpi('Depósito empresa', fmt(info.depositoInicial)) + kpi('Gastos em aberto', fmt(tot), gastos.length + ' gasto(s) da aba ' + ws.name) + kpi('Caixa da empresa com você', fmt(r2(info.saldoInicial + info.depositoInicial - tot))) + '</div>' +
+        '<p class="small" style="margin:0">' + esc(info.nome) + ' · ' + esc(info.funcao) + ' · ' + esc(info.empreendimento) + '</p>' +
+        '<p class="small muted" style="margin:0">' + lista.length + ' obras (' + lista.filter(o => o.codigo).length + ' com código). Os gastos importados não mexem no banco nem na carteira: só entram no caixa.</p>' +
+        '<button class="btn pri" data-ok>Confirmar e começar</button>');
+      d.querySelector('[data-x]').onclick = () => d.close();
+      d.querySelector('[data-ok]').onclick = async () => {
+        S.config.caixa = Object.assign(info, { obras: lista, fechamentos: [] });
+        if (!S.config.categorias.some(c => c.nome === CAT_CAIXA)) S.config.categorias.push({ nome: CAT_CAIXA, grupo: 'Trabalho (reembolsa)', reembolsavel: true });
+        const movs = gastos.map(g => ({ id: novoId('m'), kind: 'caixaimport', bolso: 'conta', valor: -g.valor, data: g.data, desc: g.desc, categoria: CAT_CAIXA, criadoEm: agoraISO(), caixa: { fornecedor: g.fornecedor, doc: g.doc, obra: g.obra, foto: null } }));
+        if (await guardar(async () => { await salvarConfig(); if (movs.length) { await DB.put(movs.map(m => ({ id: m.id, tipo: 'mov', dados: semId(m) }))); movs.forEach(m => S.movs.set(m.id, m)); } }, 'Caixa pronto')) d.close();
+      };
+    } catch (err) { console.error(err); toast('Não consegui ler a planilha: ' + (err.message || err), 6000); }
+  }
+
   /* ---------- AJUSTES ---------- */
   const LISTAS = {
     receitas: { t: 'Receitas mensais', d: 'Caem todo mês no mesmo dia.', campos: [['nome', 'Descrição', 'text'], ['dia', 'Dia', 'number'], ['valor', 'Valor', 'money']] },
@@ -1220,6 +1587,12 @@
     else if (a === 'addlinha') { const f = t.closest('form'); f.querySelector('tbody').appendChild(f.querySelector('template').content.cloneNode(true)); }
     else if (a === 'rmlinha') t.closest('tr').remove();
     else if (a === 'exportar') exportar();
+    else if (a === 'cxzero') { S.config.caixa = { nome: '', funcao: '', empreendimento: '', cidade: 'FORTALEZA', fundo: 800, saldoInicial: 0, depositoInicial: 0, obras: [], fechamentos: [] }; if (!cfg.categorias.some(c => c.nome === CAT_CAIXA)) cfg.categorias.push({ nome: CAT_CAIXA, grupo: 'Trabalho (reembolsa)', reembolsavel: true }); guardar(salvarConfig, 'Caixa criado. Preencha seus dados embaixo.'); }
+    else if (a === 'cxgasto') { S.ui.modo = 'gastei'; S.ui.catCaixa = true; S.tab = 'lancar'; render(); window.scrollTo(0, 0); }
+    else if (a === 'cxrepo') dialogoReposicao();
+    else if (a === 'cxfechar') dialogoFechar();
+    else if (a === 'cxitem') dialogoCaixaItem(t.dataset.ref, t.dataset.id);
+    else if (a === 'cxxlsx' || a === 'cxpdf') { const f = (cfg.caixa.fechamentos || []).find(x => x.id === t.dataset.f); if (f) (a === 'cxxlsx' ? gerarPlanilha(f) : gerarPDF(f)).catch(err => toast('Não gerou: ' + err.message, 6000)); }
     else if (a === 'sair') { await sb.auth.signOut(); location.reload(); }
   });
   app.addEventListener('submit', e => { const f = e.target.closest('form[data-lista]'); if (f) { e.preventDefault(); salvarLista(f); } });
