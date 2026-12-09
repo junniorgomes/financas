@@ -1156,8 +1156,8 @@
   /* ---------- INVESTIR ---------- */
   const TIPOS_INV = ['Reserva de emergência', 'Poupança', 'CDB / LCI / LCA', 'Tesouro Direto', 'Fundos', 'Ações / FIIs', 'Previdência', 'Cripto', 'Outro'];
   const invPor = id => S.config.investimentos.find(i => i.id === id);
-  /* ---------- taxas oficiais do Banco Central (CDI = série 12, Selic = série 11), % ao dia útil ---------- */
-  const SERIES = { CDI: 12, SELIC: 11 };
+  /* ---------- taxas oficiais do Banco Central (CDI = série 12, Selic = série 11, % ao dia útil; IPCA = série 433, % no mês) ---------- */
+  const SERIES = { CDI: 12, SELIC: 11, IPCA: 433 };
   const TAXAS = {};
   function lerTaxas(ix) {
     if (!TAXAS[ix]) { try { TAXAS[ix] = JSON.parse(lerLS('fin-taxa-' + ix) || 'null'); } catch (e) { TAXAS[ix] = null; } }
@@ -1166,7 +1166,9 @@
   async function carregarTaxas() {
     const usados = {};
     for (const iv of (S.config && S.config.investimentos) || []) if (iv.indexador && SERIES[iv.indexador] && (iv.hist || []).length) {
-      const d0 = iv.hist.map(h => h.data).sort()[0]; if (!usados[iv.indexador] || d0 < usados[iv.indexador]) usados[iv.indexador] = d0;
+      let d0 = iv.hist.map(h => h.data).sort()[0];
+      if (iv.indexador === 'IPCA') { d0 = d0.slice(0, 8) + '01'; const m13 = addM(hojeISO().slice(0, 7), -13) + '-01'; if (m13 < d0) d0 = m13; } // IPCA vem datado no dia 1º; 12 meses para projetar
+      if (!usados[iv.indexador] || d0 < usados[iv.indexador]) usados[iv.indexador] = d0;
     }
     const hoje = hojeISO(), br = iso => iso.slice(8, 10) + '/' + iso.slice(5, 7) + '/' + iso.slice(0, 4);
     let mudou = false;
@@ -1190,15 +1192,51 @@
     let f = 1; for (const [d, v] of Object.entries(t.d)) if (d > de && d <= ate) f *= 1 + v / 100 * pct / 100;
     return f;
   }
+  // ---------- IPCA + taxa fixa (Tesouro IPCA+ e parecidos) ----------
+  const isoMais = (iso, n) => { const d = new Date(iso + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+  const diasEntre = (de, ate) => Math.round((Date.parse(ate) - Date.parse(de)) / 864e5);
+  // dias úteis (segunda a sexta, sem contar feriados) em (de, ate]
+  function diasUteis(de, ate) {
+    const n = diasEntre(de, ate); if (n <= 0) return 0;
+    const sem = Math.floor(n / 7); let u = sem * 5, w = new Date(de + 'T12:00:00Z').getUTCDay();
+    for (let i = 0; i < n % 7; i++) { w = (w + 1) % 7; if (w && w < 6) u++; }
+    return u;
+  }
+  // IPCA do mês (%); mês ainda sem número publicado usa o último conhecido
+  const ipcaMes = (t, ym) => t.d[ym + '-01'] != null ? t.d[ym + '-01'] : t.d[t.ate] || 0;
+  function fatorIPCA(taxa, de, ate) {
+    const t = lerTaxas('IPCA'); if (!t || !(ate > de)) return 1;
+    let f = Math.pow(1 + taxa / 100, diasUteis(de, ate) / 252), cur = de;
+    while (cur < ate) { // IPCA proporcional aos dias de cada mês
+      const ym = isoMais(cur, 1).slice(0, 7), [y, m] = ym.split('-').map(Number), D = new Date(Date.UTC(y, m, 0)).getUTCDate();
+      const fimMes = ym + '-' + pad(D), seg = ate < fimMes ? ate : fimMes;
+      f *= Math.pow(1 + ipcaMes(t, ym) / 100, diasEntre(cur, seg) / D); cur = seg;
+    }
+    return f;
+  }
+  // IPCA dos últimos 12 meses publicados (% no ano), usado para projetar o futuro
+  function ipca12() {
+    const t = lerTaxas('IPCA'); if (!t) return null;
+    const ks = Object.keys(t.d).sort().slice(-12); if (ks.length < 12) return null;
+    return (ks.reduce((a, k) => a * (1 + t.d[k] / 100), 1) - 1) * 100;
+  }
+  const fatorIx = (iv, de, ate) => iv.indexador === 'IPCA' ? fatorIPCA(+iv.taxa || 0, de, ate) : fatorJuros(iv.indexador, +iv.pct || 100, de, ate);
+  // "faltam 13 anos e 8 meses"
+  function faltaTexto(de, ate) {
+    let m = (+ate.slice(0, 4) - +de.slice(0, 4)) * 12 + (+ate.slice(5, 7) - +de.slice(5, 7)); if (+ate.slice(8, 10) < +de.slice(8, 10)) m--;
+    if (m < 1) { const d = diasEntre(de, ate); return d + (d === 1 ? ' dia' : ' dias'); }
+    const a = Math.floor(m / 12), r = m % 12;
+    return [a ? a + (a === 1 ? ' ano' : ' anos') : '', r ? r + (r === 1 ? ' mês' : ' meses') : ''].filter(Boolean).join(' e ');
+  }
   // IR regressivo sobre o ganho de cada aplicação, pela idade dela
   const aliquotaIR = dias => dias <= 180 ? 0.225 : dias <= 360 ? 0.2 : dias <= 720 ? 0.175 : 0.15;
   const ehIsento = iv => !!iv.isento || iv.tipo === 'Poupança';
   function invResumo(iv) {
     let atual = 0, aport = 0, ultSaldo = null;
     const hs = (iv.hist || []).map((h, i) => Object.assign({ i }, h)).sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : a.i - b.i);
-    const ix = SERIES[iv.indexador] ? iv.indexador : null, pct = +iv.pct || 100, hoje = hojeISO();
+    const ix = SERIES[iv.indexador] ? iv.indexador : null, pct = +iv.pct || 100, taxa = +iv.taxa || 0, hoje = hojeISO();
     let lotes = [], ultData = null, estimado = 0;
-    const crescer = ate => { if (!ix || !ultData || !(ate > ultData)) return; const f = fatorJuros(ix, pct, ultData, ate); if (f !== 1) { atual *= f; lotes.forEach(l => { l.valor *= f; }); } };
+    const crescer = ate => { if (!ix || !ultData || !(ate > ultData)) return; const f = fatorIx(iv, ultData, ate); if (f !== 1) { atual *= f; lotes.forEach(l => { l.valor *= f; }); } };
     const escalar = novo => { const tot = lotes.reduce((a, l) => a + l.valor, 0); if (tot > 0) lotes.forEach(l => { l.valor *= novo / tot; }); };
     for (const h of hs) {
       if (ix && h.data > hoje) break; // com rendimento calculado, só conta o que já aconteceu
@@ -1215,7 +1253,21 @@
     let ir = 0;
     if (ix && !ehIsento(iv)) for (const l of lotes) { const g = l.valor - l.principal; if (g > 0) ir += g * aliquotaIR((new Date(hoje) - new Date(l.data)) / 864e5); }
     const t = ix ? lerTaxas(ix) : null;
-    return { atual: r2(atual), aport: r2(aport), rend: r2(atual - aport), ultSaldo, hs, ix, pct, estimado: r2(estimado), desde: ultData, taxasAte: t ? t.ate : null, ir: r2(ir), liquido: r2(atual - ir) };
+    // vencimento: quanto falta e quanto deve valer no dia (projeção com as taxas de hoje)
+    const venc = /^\d{4}-\d{2}-\d{2}$/.test(iv.venc || '') ? iv.venc : null;
+    let proj = null, projLiq = null, projHoje = null, ipcaAno = null;
+    if (venc && venc > hoje && ix && t && atual > 0) {
+      const du = diasUteis(hoje, venc); let f = 1;
+      if (ix === 'IPCA') { ipcaAno = ipca12(); const real = Math.pow(1 + taxa / 100, du / 252); projHoje = atual * real; f = ipcaAno == null ? null : real * Math.pow(1 + ipcaAno / 100, diasEntre(hoje, venc) / 365); }
+      else { const v = t.d[t.ate]; f = v == null ? null : Math.pow(1 + v / 100 * pct / 100, du); }
+      if (f) {
+        proj = atual * f; let irV = 0;
+        if (!ehIsento(iv)) for (const l of lotes) { const g = l.valor * f - l.principal; if (g > 0) irV += g * aliquotaIR(diasEntre(l.data, venc)); }
+        projLiq = proj - irV;
+      }
+    }
+    return { atual: r2(atual), aport: r2(aport), rend: r2(atual - aport), ultSaldo, hs, ix, pct, taxa, estimado: r2(estimado), desde: ultData, taxasAte: t ? t.ate : null, ir: r2(ir), liquido: r2(atual - ir),
+      venc, falta: venc && venc > hoje ? faltaTexto(hoje, venc) : null, proj: proj == null ? null : r2(proj), projLiq: projLiq == null ? null : r2(projLiq), projHoje: projHoje == null ? null : r2(projHoje), ipcaAno };
   }
   function vInvestir(main) {
     const cfg = S.config, L = cfg.investimentos;
@@ -1246,7 +1298,10 @@
         '<div class="small muted">' + esc([iv.instituicao, +iv.aporteMensal > 0 && !iv.encerrado ? 'aporta ' + fmt0(iv.aporteMensal) + ' todo dia ' + (iv.diaAporte || 5) : ''].filter(Boolean).join(' · ') || 'Sem aporte planejado') + '</div>' +
         '<div class="num" style="font-size:24px;font-weight:700">' + fmt(x.atual) + '</div>' +
         '<div class="small muted">aplicado ' + fmt(x.aport) + ' · rendimento <span class="' + (x.rend < 0 ? 'neg' : 'pos') + '">' + fmt(x.rend) + '</span>' + (x.ultSaldo ? ' · saldo conferido em ' + dBRano(x.ultSaldo) : '') + '</div>' +
-        (x.ix ? '<div class="hint" style="margin:0">' + (x.taxasAte ? 'Estimado com ' + String(x.pct).replace('.', ',') + '% ' + (x.ix === 'CDI' ? 'do CDI' : 'da Selic') + ' (taxas do Banco Central até ' + dBRano(x.taxasAte) + ')' + (x.estimado > 0.004 ? ': rendeu <b>' + fmt(x.estimado) + '</b> desde ' + dBRano(x.desde) : '') + '. ' +
+        (x.venc ? '<div class="small"><b>' + (x.falta ? 'Vence em ' + dBRano(x.venc).replace(/\/(\d\d)$/, '/' + x.venc.slice(0, 4)) + '</b> · faltam ' + x.falta : 'Venceu em ' + dBRano(x.venc).replace(/\/(\d\d)$/, '/' + x.venc.slice(0, 4)) + '</b>') +
+          (x.proj != null ? '<br>No vencimento deve valer ≈ <b class="num">' + fmt(x.proj) + '</b>' + (x.projLiq != null && x.projLiq < x.proj - 0.004 ? ' (≈ ' + fmt(x.projLiq) + ' depois do IR)' : '') +
+            (x.ix === 'IPCA' ? ', supondo IPCA de ' + x.ipcaAno.toLocaleString('pt-BR', { maximumFractionDigits: 2 }) + '% ao ano (o dos últimos 12 meses). Em dinheiro de hoje ≈ <b class="num">' + fmt(x.projHoje) + '</b>.' : ', se a taxa de hoje continuar igual.') : '') + '</div>' : '') +
+        (x.ix ? '<div class="hint" style="margin:0">' + (x.taxasAte ? 'Estimado com ' + (x.ix === 'IPCA' ? 'IPCA + ' + String(x.taxa).replace('.', ',') + '% ao ano (IPCA do Banco Central até ' + mesNome(x.taxasAte) + '; mês sem número ainda usa o último)' : String(x.pct).replace('.', ',') + '% ' + (x.ix === 'CDI' ? 'do CDI' : 'da Selic') + ' (taxas do Banco Central até ' + dBRano(x.taxasAte) + ')') + (x.estimado > 0.004 ? ': rendeu <b>' + fmt(x.estimado) + '</b> desde ' + dBRano(x.desde) : '') + '. ' +
           (ehIsento(iv) ? 'Sem IR.' : 'Se resgatar hoje, depois do IR ≈ <b>' + fmt(x.liquido) + '</b> (IR ' + fmt(x.ir) + ').') + ' Confira com o banco de vez em quando em <b>Atualizar saldo</b>.' : 'Ainda sem as taxas do Banco Central (precisa de internet). Mostrando o último saldo.') + '</div>' : '') +
         (meta > 0 ? '<div class="bar"><i style="width:' + pct.toFixed(1) + '%"></i></div><div class="small muted">' + Math.round(pct) + '% da meta de ' + fmt0(meta) + (meta > x.atual ? ' · faltam ' + fmt0(meta - x.atual) : ' · meta atingida') + ritmo + '</div>' : '') +
         '<div class="btns"><button class="btn sm pri" data-act="invmov" data-id="' + esc(iv.id) + '" data-t="aporte">Aporte</button><button class="btn sm" data-act="invmov" data-id="' + esc(iv.id) + '" data-t="resgate">Resgate</button>' +
@@ -1266,21 +1321,30 @@
       '<div class="row"><label class="f">Meta (opcional)<input name="meta" inputmode="decimal" value="' + esc(o.meta ? String(o.meta).replace('.', ',') : '') + '" placeholder="ex.: 15.000"></label>' +
       '<label class="f">Aporte por mês<input name="aporteMensal" inputmode="decimal" value="' + esc(o.aporteMensal ? String(o.aporteMensal).replace('.', ',') : '') + '" placeholder="0"></label>' +
       '<label class="f">Dia do aporte<input name="diaAporte" type="number" min="1" max="31" value="' + esc(o.diaAporte || 5) + '"></label></div>' +
-      '<div class="row"><label class="f">Rende<select name="indexador"><option value="">Não calcular</option><option value="CDI"' + (o.indexador === 'CDI' ? ' selected' : '') + '>% do CDI</option><option value="SELIC"' + (o.indexador === 'SELIC' ? ' selected' : '') + '>% da Selic</option></select></label>' +
-      '<label class="f">Percentual<input name="pct" inputmode="decimal" value="' + esc(String(o.pct || 100).replace('.', ',')) + '"></label></div>' +
+      '<div class="row"><label class="f">Rende<select name="indexador"><option value="">Não calcular</option><option value="CDI"' + (o.indexador === 'CDI' ? ' selected' : '') + '>% do CDI</option><option value="SELIC"' + (o.indexador === 'SELIC' ? ' selected' : '') + '>% da Selic</option><option value="IPCA"' + (o.indexador === 'IPCA' ? ' selected' : '') + '>IPCA + taxa fixa</option></select></label>' +
+      '<label class="f" data-campo="pct">Percentual<input name="pct" inputmode="decimal" value="' + esc(String(o.pct || 100).replace('.', ',')) + '"></label>' +
+      '<label class="f" data-campo="taxa">Taxa fixa (% ao ano)<input name="taxa" inputmode="decimal" value="' + esc(o.taxa ? String(o.taxa).replace('.', ',') : '') + '" placeholder="ex.: 7,23"></label></div>' +
+      '<label class="f">Vencimento (opcional)<input name="venc" type="date" value="' + esc(o.venc || '') + '"></label>' +
       '<label class="small" style="display:flex;gap:6px;align-items:center"><input type="checkbox" name="isento" style="width:auto"' + (o.isento ? ' checked' : '') + '> isento de IR (LCI, LCA; poupança já é isenta)</label>' +
-      '<p class="small muted" style="margin:0">Com "Rende" escolhido, o app usa as taxas oficiais do Banco Central para estimar o valor de hoje. Ex.: CDB de liquidez diária a 100% do CDI.</p>' +
+      '<p class="small muted" style="margin:0">Com "Rende" escolhido, o app usa as taxas oficiais do Banco Central para estimar o valor de hoje. Ex.: CDB de liquidez diária a 100% do CDI; Tesouro IPCA+ 2040 a IPCA + 7,23%.</p>' +
       (iv ? '' : '<label class="f">Quanto já tem aplicado hoje (opcional)<input name="inicial" inputmode="decimal" placeholder="0,00"></label>') +
       (iv ? '<label class="small" style="display:flex;gap:6px;align-items:center"><input type="checkbox" name="encerrado" style="width:auto"' + (o.encerrado ? ' checked' : '') + '> encerrado (some da previsão e do aporte planejado)</label>' : '') +
       '<div class="btns"><button class="btn pri" type="submit" style="flex:1">Salvar</button>' + (iv ? '<button class="btn bad" type="button" data-del>Apagar</button>' : '') + '</div></div></form>');
     d.querySelector('[data-x]').onclick = () => d.close();
+    const selIx = d.querySelector('[name="indexador"]'), mostraCampos = () => { const ipca = selIx.value === 'IPCA'; d.querySelector('[data-campo="pct"]').style.display = ipca ? 'none' : ''; d.querySelector('[data-campo="taxa"]').style.display = ipca ? '' : 'none'; };
+    selIx.addEventListener('change', mostraCampos); mostraCampos();
     d.querySelector('form').addEventListener('submit', async e => {
       e.preventDefault(); const F = e.target.elements;
+      const venc = F.venc.value || '', taxa = r2(parseValor(F.taxa.value) || 0);
+      if (venc && venc !== (o.venc || '') && venc <= hojeISO()) { toast('O vencimento precisa ser uma data futura.'); return; }
+      if (F.indexador.value === 'IPCA' && !(taxa > 0)) { toast('Digite a taxa fixa ao ano (ex.: 7,23).'); return; }
       const novo = Object.assign(iv || { id: novoId('i'), hist: [] }, {
         nome: F.nome.value.trim(), tipo: F.tipo.value, instituicao: F.instituicao.value.trim(),
         meta: r2(parseValor(F.meta.value) || 0), aporteMensal: r2(parseValor(F.aporteMensal.value) || 0), diaAporte: Math.min(31, Math.max(1, +F.diaAporte.value || 5)),
         indexador: F.indexador.value, pct: r2(parseValor(F.pct.value) || 100), isento: F.isento.checked
       });
+      if (F.indexador.value === 'IPCA') novo.taxa = taxa; else delete novo.taxa;
+      if (venc) novo.venc = venc; else delete novo.venc;
       if (F.encerrado) novo.encerrado = F.encerrado.checked;
       if (!iv) {
         const ini = parseValor(F.inicial.value);
